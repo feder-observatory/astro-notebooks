@@ -20,6 +20,9 @@ AXIS_PADDING = 0.05
 # bqplot's own colour cycle, so each star gets a colour of its own.
 COLORS = list(CATEGORY10)
 
+# Opacity of the unbinned points, shown faded behind the bins.
+UNBINNED_OPACITY = 0.25
+
 # Marker shapes, one per night, when more than one night is plotted at once.
 MARKERS = ("circle", "square", "diamond", "triangle-up", "triangle-down", "cross", "plus")
 
@@ -827,6 +830,8 @@ class LightCurveViewer(ipw.HBox):
 
         show_errors = self.error_bars.value and err_all is not None
         marks = []
+        # Unbinned points, drawn first so that every star's bins are on top.
+        faded = []
         for i, star_id in enumerate(selected):
             rows = (ids == star_id) & in_night
             x = x_all[rows]
@@ -840,11 +845,25 @@ class LightCurveViewer(ipw.HBox):
             star_keys = keys[rows][good]
             if err is not None:
                 err = err[good]
+            color = COLORS[i % len(COLORS)]
+            if bin_minutes and bin_minutes > 0:
+                # Every image stays on the plot, faded, behind the bins.
+                faded.append(
+                    Scatter(
+                        x=x,
+                        y=y,
+                        scales={"x": self.x_scale, "y": self.y_scale},
+                        colors=[color],
+                        opacities=[UNBINNED_OPACITY],
+                        marker=MARKERS[0],
+                        display_legend=False,
+                        default_size=12,
+                    )
+                )
             x, y, err, star_keys = bin_points(
                 bjd_all[rows][good], x, y, err, star_keys, bin_minutes
             )
             label = next(lab for lab, sid in self.stars.options if sid == star_id)
-            color = COLORS[i % len(COLORS)]
             if night_marker:
                 groups = [
                     (star_keys == key, f"{label}, {night_label(key)}", marker)
@@ -878,7 +897,7 @@ class LightCurveViewer(ipw.HBox):
                     display_legend=False,
                 )
                 marks.append(bars)
-        self._install_marks(marks)
+        self._install_marks(faded + marks)
         self.fit_axes()
 
     def fit_axes(self):

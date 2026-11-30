@@ -871,6 +871,14 @@ def test_bin_points_never_mixes_nights_and_nan_error():
     assert np.isnan(berr[0]) and np.isfinite(berr[1])
 
 
+def binned(viewer):
+    return [s for s in scatters(viewer) if s.display_legend]
+
+
+def faded(viewer):
+    return [s for s in scatters(viewer) if not s.display_legend]
+
+
 def test_viewer_bins_points(table, source_list):
     viewer = LightCurveViewer(table, source_list)
     viewer.passband.value = "V"
@@ -878,13 +886,19 @@ def test_viewer_bins_points(table, source_list):
     assert len(scatters(viewer)[0].x) == N_POINTS
     # Images are 14.4 minutes apart, so 30-minute bins hold 3, 2 and 1.
     viewer.bin_minutes.value = 30
-    (scatter,) = scatters(viewer)
+    (scatter,) = binned(viewer)
     assert len(scatter.x) == 3
+    # Every image is still shown, faded, behind the bins.
+    (raw,) = faded(viewer)
+    assert len(raw.x) == N_POINTS
+    assert raw.opacities[0] < 1
+    assert viewer.figure.marks[0] is raw
     lines = [m for m in viewer.figure.marks if type(m).__name__ == "Lines"][0]
     assert lines.x.shape == (3, 2)
     viewer.x_axis.value = "Airmass"
-    assert len(scatters(viewer)[0].x) == 3
+    assert len(binned(viewer)[0].x) == 3
     viewer.bin_minutes.value = 0
+    assert faded(viewer) == []
     assert len(scatters(viewer)[0].x) == N_POINTS
 
 
@@ -892,7 +906,8 @@ def test_viewer_binning_keeps_night_markers():
     viewer = LightCurveViewer(make_two_night_table())
     viewer.stars.value = (1,)
     viewer.bin_minutes.value = 30
-    assert [len(s.x) for s in scatters(viewer)] == [3, 3]
+    assert [len(s.x) for s in binned(viewer)] == [3, 3]
+    assert [len(s.x) for s in faded(viewer)] == [2 * N_POINTS]
 
 
 def test_bin_control_hidden_without_times(source_list):
