@@ -893,8 +893,14 @@ def test_viewer_bins_points(table, source_list):
     assert len(raw.x) == N_POINTS
     assert raw.opacities[0] < 1
     assert viewer.figure.marks[0] is raw
-    lines = [m for m in viewer.figure.marks if type(m).__name__ == "Lines"][0]
-    assert lines.x.shape == (3, 2)
+    # Error bars on the images as well as on the bins, faded too.
+    lines = [m for m in viewer.figure.marks if type(m).__name__ == "Lines"]
+    assert sorted(m.x.shape[0] for m in lines) == [3, N_POINTS]
+    faded_bars = [m for m in lines if m.x.shape[0] == N_POINTS][0]
+    assert faded_bars.opacities[0] == raw.opacities[0]
+    viewer.error_bars.value = False
+    assert not any(type(m).__name__ == "Lines" for m in viewer.figure.marks)
+    viewer.error_bars.value = True
     viewer.x_axis.value = "Airmass"
     assert len(binned(viewer)[0].x) == 3
     viewer.bin_minutes.value = 0

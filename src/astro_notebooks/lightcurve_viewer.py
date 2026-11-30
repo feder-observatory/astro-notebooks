@@ -20,8 +20,9 @@ AXIS_PADDING = 0.05
 # bqplot's own colour cycle, so each star gets a colour of its own.
 COLORS = list(CATEGORY10)
 
-# Opacity of the unbinned points, shown faded behind the bins.
-UNBINNED_OPACITY = 0.25
+# Opacity of the unbinned points, and their error bars, shown faded behind
+# the bins. Not much lower: they need to be seen on a dark background too.
+UNBINNED_OPACITY = 0.45
 
 # Marker shapes, one per night, when more than one night is plotted at once.
 MARKERS = ("circle", "square", "diamond", "triangle-up", "triangle-down", "cross", "plus")
@@ -857,9 +858,11 @@ class LightCurveViewer(ipw.HBox):
                         opacities=[UNBINNED_OPACITY],
                         marker=MARKERS[0],
                         display_legend=False,
-                        default_size=12,
+                        default_size=16,
                     )
                 )
+                if show_errors:
+                    faded.append(self._error_bars(x, y, err, color, UNBINNED_OPACITY))
             x, y, err, star_keys = bin_points(
                 bjd_all[rows][good], x, y, err, star_keys, bin_minutes
             )
@@ -885,20 +888,26 @@ class LightCurveViewer(ipw.HBox):
                 )
                 marks.append(scatter)
             if show_errors:
-                # A point with no error is still plotted, just without a bar.
-                e = err
-                has_error = np.isfinite(e)
-                xb, yb, e = x[has_error], y[has_error], e[has_error]
-                bars = Lines(
-                    x=np.column_stack([xb, xb]),
-                    y=np.column_stack([yb - e, yb + e]),
-                    scales={"x": self.x_scale, "y": self.y_scale},
-                    colors=[color],
-                    display_legend=False,
-                )
-                marks.append(bars)
+                marks.append(self._error_bars(x, y, err, color))
         self._install_marks(faded + marks)
         self.fit_axes()
+
+    def _error_bars(self, x, y, err, color, opacity=1.0):
+        """
+        A vertical bar of plus and minus one error on each point.
+
+        A point with no error is still plotted, just without a bar.
+        """
+        has_error = np.isfinite(err)
+        x, y, err = x[has_error], y[has_error], err[has_error]
+        return Lines(
+            x=np.column_stack([x, x]),
+            y=np.column_stack([y - err, y + err]),
+            scales={"x": self.x_scale, "y": self.y_scale},
+            colors=[color],
+            opacities=[opacity],
+            display_legend=False,
+        )
 
     def fit_axes(self):
         """
