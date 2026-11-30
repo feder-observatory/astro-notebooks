@@ -852,6 +852,19 @@ def test_bin_points_averages_within_bins():
     np.testing.assert_array_equal(bkeys, [0, 0, 0])
 
 
+def test_bin_points_drops_empty_bins():
+    # A gap of an hour in the night leaves empty 5-minute bins between.
+    minutes = np.array([0, 2, 61, 63.0])
+    bjd = 2460000.0 + minutes / (24 * 60)
+    y = np.array([1.0, 3, 5, 7])
+    bx, by, berr, bkeys = bin_points(
+        bjd, minutes, y, np.full(4, 0.1), np.zeros(4, dtype=int), 5
+    )
+    np.testing.assert_allclose(bx, [1, 62])
+    np.testing.assert_allclose(by, [2, 6])
+    assert np.isfinite(berr).all()
+
+
 def test_bin_points_zero_is_no_binning():
     bjd = np.array([1.0, 2.0])
     x, y, keys = bjd.copy(), np.array([3.0, 4.0]), np.zeros(2, dtype=int)
@@ -859,7 +872,7 @@ def test_bin_points_zero_is_no_binning():
     assert out[0] is x and out[1] is y and out[2] is None
 
 
-def test_bin_points_never_mixes_nights_and_nan_error():
+def test_bin_points_never_mixes_nights_and_skips_nan_error():
     bjd = np.array([10.0, 10.001, 11.0, 11.001])
     y = np.array([1.0, 3.0, 5.0, 7.0])
     err = np.array([0.1, np.nan, 0.1, 0.1])
@@ -868,7 +881,8 @@ def test_bin_points_never_mixes_nights_and_nan_error():
     bx, by, berr, bkeys = bin_points(bjd, bjd, y, err, keys, 36 * 60)
     np.testing.assert_allclose(by, [2, 6])
     np.testing.assert_array_equal(bkeys, [7, 8])
-    assert np.isnan(berr[0]) and np.isfinite(berr[1])
+    # As in lightkurve, a point with no error adds nothing to the sum.
+    np.testing.assert_allclose(berr, [0.1 / 2, np.sqrt(2) * 0.1 / 2])
 
 
 def binned(viewer):
