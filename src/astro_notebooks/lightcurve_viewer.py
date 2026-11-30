@@ -20,6 +20,10 @@ AXIS_PADDING = 0.05
 # bqplot's own colour cycle, so each star gets a colour of its own.
 COLORS = list(CATEGORY10)
 
+# Opacity of the unbinned points, and their error bars, shown faded behind
+# the bins. Not much lower: they need to be seen on a dark background too.
+UNBINNED_OPACITY = 0.45
+
 # Marker shapes, one per night, when more than one night is plotted at once.
 MARKERS = ("circle", "square", "diamond", "triangle-up", "triangle-down", "cross", "plus")
 
@@ -223,6 +227,67 @@ def x_axis_values(table, choice, reference_bjd=None):
     if choice == "Airmass":
         return _as_float_array(table["airmass"]), "Airmass"
     raise ValueError(f"Unknown x axis choice: {choice!r}")
+
+
+def bin_points(bjd, x, y, err, keys, bin_minutes):
+    """
+    Average the points of one star into bins of time.
+
+    Parameters
+    ----------
+    bjd : numpy.ndarray
+        Time of each point, in days. Points with no time are left out.
+    x, y : numpy.ndarray
+        The plotted values of each point.
+    err : numpy.ndarray or None
+        The error of each point in ``y``, or None if there are none.
+    keys : numpy.ndarray
+        The night of each point (see `night_keys`); a bin never mixes nights.
+    bin_minutes : float
+        Width of a bin in minutes. Zero or less means no binning, and the
+        points are given back as they are.
+
+    Returns
+    -------
+    x, y, err, keys : numpy.ndarray
+        One entry per bin that has a point in it, in order of time. ``x``
+        and ``y`` are the means of the points in the bin. ``err`` (None if
+        ``err`` was None) is the error of that mean, the errors of the points
+        added in quadrature and divided by their number; it is NaN if any
+        point in the bin has no error. Bins start at the first image of each
+        night of the star.
+    """
+    if not bin_minutes or bin_minutes <= 0:
+        return x, y, err, keys
+    good = np.isfinite(bjd)
+    bjd, x, y, keys = bjd[good], x[good], y[good], keys[good]
+    if err is not None:
+        err = err[good]
+    if bjd.size == 0:
+        return x, y, err, keys
+    width = bin_minutes / (24 * 60)
+    index = np.empty(bjd.size, dtype=np.int64)
+    night_start = {}
+    for key in np.unique(keys):
+        in_night = keys == key
+        night_start[key] = bjd[in_night].min()
+        index[in_night] = np.floor(
+            (bjd[in_night] - night_start[key]) / width
+        ).astype(np.int64)
+    # Bins in time order: nights by their first image, then bin number.
+    bins = sorted({(night_start[k], k, i) for k, i in zip(keys, index)})
+    out_x = np.empty(len(bins))
+    out_y = np.empty(len(bins))
+    out_err = np.empty(len(bins)) if err is not None else None
+    out_keys = np.empty(len(bins), dtype=keys.dtype)
+    for n, (_, key, i) in enumerate(bins):
+        members = (keys == key) & (index == i)
+        out_x[n] = x[members].mean()
+        out_y[n] = y[members].mean()
+        out_keys[n] = key
+        if err is not None:
+            out_err[n] = np.sqrt(np.sum(err[members] ** 2)) / members.sum()
+    return out_x, out_y, out_err, out_keys
 
 
 def observatory_longitude(table):
@@ -457,6 +522,9 @@ class LightCurveViewer(ipw.HBox):
     night : `ipywidgets.Dropdown`
         The night to plot, or `ALL_NIGHTS`. Only shown in the controls when
         the file has more than one night.
+    bin_minutes : `ipywidgets.BoundedFloatText`
+        Width, in minutes, of the bins of time the points are averaged in;
+        0 for no binning. Not shown when the table has no ``bjd`` column.
     pan_zoom : `ipywidgets.ToggleButton`
         Lets the mouse pan (drag) and zoom (scroll) the plot.
     reset_view : `ipywidgets.Button`
@@ -501,6 +569,19 @@ class LightCurveViewer(ipw.HBox):
             min=0, max=1, step=0.01, value=0, description="Offset"
         )
         self.error_bars = ipw.Checkbox(value=True, description="Error bars")
+        # A text box rather than a slider, so any width can be typed in.
+        self.bin_minutes = ipw.BoundedFloatText(
+            value=0,
+            min=0,
+            max=24 * 60,
+            step=1,
+            description="Bin (min)",
+            tooltip="Average the points in bins this many minutes wide; 0 for no binning",
+        )
+        self.bin_note = ipw.HTML(
+            '<span style="opacity: 0.6; font-size: 85%">'
+            "Minutes per bin; 0 shows every image</span>"
+        )
         self.title = ipw.Text(description="Title")
 
         self._missing = missing
@@ -567,10 +648,16 @@ class LightCurveViewer(ipw.HBox):
             self.stars,
             self.offset,
             self.error_bars,
+            self.bin_minutes,
+            self.bin_note,
             self.title,
         ]
         if len(night_options(self._night_keys)) < 2:
             controls.remove(self.night)
+        if "bjd" not in self.table.colnames:
+            # Binning is in time, so it needs the times.
+            controls.remove(self.bin_minutes)
+            controls.remove(self.bin_note)
         self.controls = ipw.VBox(controls)
         self.children = [self.plot, self.controls]
         # The controls drop below the plot when there is no room beside it,
@@ -587,6 +674,7 @@ class LightCurveViewer(ipw.HBox):
             self.stars,
             self.offset,
             self.error_bars,
+            self.bin_minutes,
         ):
             widget.observe(self._on_change, names="value")
         self.title.observe(self._on_title, names="value")
@@ -734,9 +822,17 @@ class LightCurveViewer(ipw.HBox):
             if len(nights) > 1:
                 night_marker = {key: MARKERS[i % len(MARKERS)] for i, key in enumerate(nights)}
         keys = self._night_keys[in_band]
+        if "bjd" in data.colnames:
+            bjd_all = _as_float_array(data["bjd"])
+            bin_minutes = self.bin_minutes.value
+        else:
+            bjd_all = np.full(len(data), np.nan)
+            bin_minutes = 0
 
         show_errors = self.error_bars.value and err_all is not None
         marks = []
+        # Unbinned points, drawn first so that every star's bins are on top.
+        faded = []
         for i, star_id in enumerate(selected):
             rows = (ids == star_id) & in_night
             x = x_all[rows]
@@ -748,8 +844,29 @@ class LightCurveViewer(ipw.HBox):
             good = np.isfinite(x) & np.isfinite(y)
             x, y = x[good], y[good]
             star_keys = keys[rows][good]
-            label = next(lab for lab, sid in self.stars.options if sid == star_id)
+            if err is not None:
+                err = err[good]
             color = COLORS[i % len(COLORS)]
+            if bin_minutes and bin_minutes > 0:
+                # Every image stays on the plot, faded, behind the bins.
+                faded.append(
+                    Scatter(
+                        x=x,
+                        y=y,
+                        scales={"x": self.x_scale, "y": self.y_scale},
+                        colors=[color],
+                        opacities=[UNBINNED_OPACITY],
+                        marker=MARKERS[0],
+                        display_legend=False,
+                        default_size=16,
+                    )
+                )
+                if show_errors:
+                    faded.append(self._error_bars(x, y, err, color, UNBINNED_OPACITY))
+            x, y, err, star_keys = bin_points(
+                bjd_all[rows][good], x, y, err, star_keys, bin_minutes
+            )
+            label = next(lab for lab, sid in self.stars.options if sid == star_id)
             if night_marker:
                 groups = [
                     (star_keys == key, f"{label}, {night_label(key)}", marker)
@@ -771,20 +888,26 @@ class LightCurveViewer(ipw.HBox):
                 )
                 marks.append(scatter)
             if show_errors:
-                # A point with no error is still plotted, just without a bar.
-                e = err[good]
-                has_error = np.isfinite(e)
-                xb, yb, e = x[has_error], y[has_error], e[has_error]
-                bars = Lines(
-                    x=np.column_stack([xb, xb]),
-                    y=np.column_stack([yb - e, yb + e]),
-                    scales={"x": self.x_scale, "y": self.y_scale},
-                    colors=[color],
-                    display_legend=False,
-                )
-                marks.append(bars)
-        self._install_marks(marks)
+                marks.append(self._error_bars(x, y, err, color))
+        self._install_marks(faded + marks)
         self.fit_axes()
+
+    def _error_bars(self, x, y, err, color, opacity=1.0):
+        """
+        A vertical bar of plus and minus one error on each point.
+
+        A point with no error is still plotted, just without a bar.
+        """
+        has_error = np.isfinite(err)
+        x, y, err = x[has_error], y[has_error], err[has_error]
+        return Lines(
+            x=np.column_stack([x, x]),
+            y=np.column_stack([y - err, y + err]),
+            scales={"x": self.x_scale, "y": self.y_scale},
+            colors=[color],
+            opacities=[opacity],
+            display_legend=False,
+        )
 
     def fit_axes(self):
         """
