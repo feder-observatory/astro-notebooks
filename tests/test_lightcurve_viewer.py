@@ -9,6 +9,7 @@ from astro_notebooks.lightcurve_viewer import (
     MARKERS,
     LightCurveViewer,
     available_quantities,
+    bin_points,
     default_stars,
     night_keys,
     night_label,
@@ -834,3 +835,66 @@ def test_plot_narrows_and_controls_wrap_in_a_narrow_window(table, source_list):
     # Starts at full width, may shrink, never grows.
     assert viewer.plot.layout.flex == "0 1 650px"
     assert viewer.plot.layout.min_width == "250px"
+
+
+def test_bin_points_averages_within_bins():
+    # Images every 4 minutes; 10-minute bins hold 3, 2 and 1 of them.
+    minutes = np.array([0, 4, 8, 12, 16, 20.0])
+    bjd = 2460000.0 + minutes / (24 * 60)
+    x = minutes.copy()
+    y = np.array([1.0, 2, 3, 4, 5, 6])
+    err = np.full(6, 0.3)
+    keys = np.zeros(6, dtype=int)
+    bx, by, berr, bkeys = bin_points(bjd, x, y, err, keys, 10)
+    np.testing.assert_allclose(bx, [4, 14, 20])
+    np.testing.assert_allclose(by, [2, 4.5, 6])
+    np.testing.assert_allclose(berr, [0.3 / np.sqrt(3), 0.3 / np.sqrt(2), 0.3])
+    np.testing.assert_array_equal(bkeys, [0, 0, 0])
+
+
+def test_bin_points_zero_is_no_binning():
+    bjd = np.array([1.0, 2.0])
+    x, y, keys = bjd.copy(), np.array([3.0, 4.0]), np.zeros(2, dtype=int)
+    out = bin_points(bjd, x, y, None, keys, 0)
+    assert out[0] is x and out[1] is y and out[2] is None
+
+
+def test_bin_points_never_mixes_nights_and_nan_error():
+    bjd = np.array([10.0, 10.001, 11.0, 11.001])
+    y = np.array([1.0, 3.0, 5.0, 7.0])
+    err = np.array([0.1, np.nan, 0.1, 0.1])
+    keys = np.array([7, 7, 8, 8])
+    # A bin a day and a half wide would span both nights if keys were ignored.
+    bx, by, berr, bkeys = bin_points(bjd, bjd, y, err, keys, 36 * 60)
+    np.testing.assert_allclose(by, [2, 6])
+    np.testing.assert_array_equal(bkeys, [7, 8])
+    assert np.isnan(berr[0]) and np.isfinite(berr[1])
+
+
+def test_viewer_bins_points(table, source_list):
+    viewer = LightCurveViewer(table, source_list)
+    viewer.passband.value = "V"
+    viewer.stars.value = (2,)
+    assert len(scatters(viewer)[0].x) == N_POINTS
+    # Images are 14.4 minutes apart, so 30-minute bins hold 3, 2 and 1.
+    viewer.bin_minutes.value = 30
+    (scatter,) = scatters(viewer)
+    assert len(scatter.x) == 3
+    lines = [m for m in viewer.figure.marks if type(m).__name__ == "Lines"][0]
+    assert lines.x.shape == (3, 2)
+    viewer.x_axis.value = "Airmass"
+    assert len(scatters(viewer)[0].x) == 3
+    viewer.bin_minutes.value = 0
+    assert len(scatters(viewer)[0].x) == N_POINTS
+
+
+def test_viewer_binning_keeps_night_markers():
+    viewer = LightCurveViewer(make_two_night_table())
+    viewer.stars.value = (1,)
+    viewer.bin_minutes.value = 30
+    assert [len(s.x) for s in scatters(viewer)] == [3, 3]
+
+
+def test_bin_control_hidden_without_times(source_list):
+    viewer = LightCurveViewer(make_table(drop=["bjd"]), source_list)
+    assert viewer.bin_minutes not in viewer.controls.children
