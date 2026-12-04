@@ -427,6 +427,35 @@ def _tick_label_key(value):
     return np.format_float_positional(float(value) + 0.0, trim="-")
 
 
+class _TickValuesLastAxis(Axis):
+    """
+    A bqplot axis that sends its ``tick_values`` after its other changes.
+
+    When bqplot's JavaScript gets new ``tick_values`` it draws the ticks
+    again a moment later, on the next animation frame, but with the tick
+    labels it has at the time it got them. If new ``tick_labels`` or a new
+    ``tick_format`` come after the ``tick_values`` in the same message, that
+    later drawing puts the old labels back over the new ones, and a tick with
+    no old label is written as a bare number such as "4.375678e+3".
+    ipywidgets puts the changes made in one ``hold_sync`` block into a
+    message in the order of a Python set, which changes from one kernel to
+    the next, so this happened in some kernels and not others.
+    """
+
+    def send_state(self, key=None):
+        """
+        Send the state of ``key`` to the browser, with ``tick_values`` last.
+
+        Parameters
+        ----------
+        key : str, iterable of str or None, optional
+            Names of the traits to send; None sends all of them.
+        """
+        if key is not None and not isinstance(key, str):
+            key = sorted(key, key=lambda name: name == "tick_values")
+        super().send_state(key)
+
+
 def bin_points(bjd, x, y, err, keys, bin_minutes):
     """
     Average the points of one star into bins of time.
@@ -795,10 +824,10 @@ class LightCurveViewer(ipw.HBox):
         # On the same scale as the bottom axis, so its ticks stay with the
         # points when the plot is panned or zoomed. No grid lines: the bottom
         # axis already draws them, and these ticks are in other places.
-        self.utc_axis = Axis(
+        self.utc_axis = _TickValuesLastAxis(
             scale=self.x_scale, side="top", label="", grid_lines="none", visible=False
         )
-        self._bottom_axis = Axis(scale=self.x_scale, label="", num_ticks=6)
+        self._bottom_axis = _TickValuesLastAxis(scale=self.x_scale, label="", num_ticks=6)
         self.figure = Figure(
             marks=[],
             axes=[
@@ -1165,8 +1194,9 @@ class LightCurveViewer(ipw.HBox):
             self._bottom_axis.tick_values = bjd_ticks
             self._bottom_axis.tick_format = bjd_format
         show = len(labels) > 0
-        # All in one message, so the browser never draws new ticks with the
-        # labels of the old ones.
+        # All in one message, with the tick values last (see
+        # `_TickValuesLastAxis`), so the browser never draws new ticks with
+        # the labels of the old ones.
         with self.utc_axis.hold_sync():
             self.utc_axis.tick_values = ticks
             self.utc_axis.tick_labels = {

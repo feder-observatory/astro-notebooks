@@ -1,3 +1,4 @@
+import itertools
 import warnings
 
 import astropy.units as u
@@ -1240,6 +1241,41 @@ def test_utc_axis_follows_pan_and_zoom(table, source_list):
     # "Reset view" brings back the ticks for the points.
     viewer.fit_axes()
     assert viewer.utc_axis.label == "UTC (light-time corrected) on 2022-11-26"
+
+
+def test_tick_values_are_sent_after_their_labels(table, source_list, monkeypatch):
+    """The tick values of the BJD and UTC axes go to the browser after their
+    labels and format, in the same message. bqplot draws ticks moved by new
+    tick values with the labels it has when it gets them, so the other order
+    leaves the old labels on the new ticks, or a bare number where a tick
+    had no old label. The order must not depend on the order of a Python
+    set, which changes from one kernel to the next."""
+    viewer = LightCurveViewer(table, source_list)
+    viewer.passband.value = "V"
+    axes = (viewer.figure.axes[0], viewer.utc_axis)
+    sent = {axis: [] for axis in axes}
+    for axis in axes:
+        monkeypatch.setattr(
+            axis.comm,
+            "send",
+            lambda data, buffers=None, axis=axis: sent[axis].append(list(data["state"])),
+        )
+
+    # Whatever order the names come in, the tick values are last.
+    names = ["tick_values", "tick_labels", "tick_format", "label"]
+    for order in itertools.permutations(names):
+        axes[1].send_state(order)
+        assert sent[axes[1]][-1][-1] == "tick_values"
+        assert sorted(sent[axes[1]][-1]) == sorted(names)
+
+    # A zoom, as from the mouse, that changes the BJD format and every UTC tick.
+    for axis in axes:
+        sent[axis].clear()
+    with viewer.x_scale.hold_trait_notifications():
+        viewer.x_scale.min = 2910.00001
+        viewer.x_scale.max = 2910.00011
+    assert sent[axes[0]] == [["tick_format", "tick_values"]]
+    assert sent[axes[1]][-1][-2:] == ["tick_labels", "tick_values"]
 
 
 def test_utc_axis_hidden_with_nothing_plotted(table, source_list):
