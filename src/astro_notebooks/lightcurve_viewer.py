@@ -8,6 +8,7 @@ from astropy.table import Table
 from astropy.time import Time
 from bqplot import Axis, Figure, LinearScale, Lines, PanZoom, Scatter
 from bqplot.colorschemes import CATEGORY10
+from bqplot_image_gl.interacts import MouseInteraction
 from erfa import ErfaError, ErfaWarning
 
 # Marker names (in the source list) of the stars a student most likely
@@ -33,6 +34,10 @@ MARKERS = ("circle", "square", "diamond", "triangle-up", "triangle-down", "cross
 PLOT_WIDTH = "650px"
 PLOT_HEIGHT = "450px"
 PLOT_MIN_WIDTH = "250px"
+
+# Least time, in milliseconds, between two cursor positions sent from the
+# browser: each one is a round trip to the kernel. astrowidgets uses the same.
+CURSOR_THROTTLE = 70
 
 # File name of the PNG when the plot has no title.
 DEFAULT_PNG_NAME = "light-curve"
@@ -756,6 +761,9 @@ class LightCurveViewer(ipw.HBox):
     bin_minutes : `ipywidgets.BoundedFloatText`
         Width, in minutes, of the bins of time the points are averaged in;
         0 for no binning. Not shown when the table has no ``bjd`` column.
+    cursor_readout : `ipywidgets.HTML`
+        The x and y of the mouse cursor over the plot, in the units of the
+        axes, just under the plot; hidden when the cursor leaves the plot.
     pan_zoom : `ipywidgets.ToggleButton`
         Lets the mouse pan (drag) and zoom (scroll) the plot.
     reset_view : `ipywidgets.Button`
@@ -850,6 +858,17 @@ class LightCurveViewer(ipw.HBox):
         self.figure.layout.height = PLOT_HEIGHT
 
         self._pan_zoom = PanZoom(scales={"x": [self.x_scale], "y": [self.y_scale]})
+        # A figure has only one interaction, so this one is always it, and
+        # hands the mouse on to pan/zoom (as its ``next``) when that is on.
+        self._mouse = MouseInteraction(
+            x_scale=self.x_scale,
+            y_scale=self.y_scale,
+            events=["mousemove", "mouseleave"],
+            move_throttle=CURSOR_THROTTLE,
+        )
+        self._mouse.on_msg(self._on_mouse)
+        self.figure.interaction = self._mouse
+        self.cursor_readout = ipw.HTML()
         button_layout = ipw.Layout(width="auto")
         self.pan_zoom = ipw.ToggleButton(
             value=False,
@@ -874,7 +893,7 @@ class LightCurveViewer(ipw.HBox):
         # No wider than PLOT_WIDTH, but free to shrink: a plot of fixed width
         # is cut off on the right when the window is narrower than it is.
         self.plot = ipw.VBox(
-            [self.figure, self.view_buttons],
+            [self.figure, self.cursor_readout, self.view_buttons],
             layout=ipw.Layout(flex=f"0 1 {PLOT_WIDTH}", min_width=PLOT_MIN_WIDTH),
         )
 
@@ -1026,7 +1045,38 @@ class LightCurveViewer(ipw.HBox):
         self._redraw()
 
     def _on_pan_zoom(self, change):
-        self.figure.interaction = self._pan_zoom if change["new"] else None
+        self._mouse.next = self._pan_zoom if change["new"] else None
+
+    def _on_mouse(self, interaction, content, buffers):
+        """
+        Show where the mouse cursor is, from a message sent by the browser.
+
+        Parameters
+        ----------
+        interaction : `bqplot_image_gl.interacts.MouseInteraction`
+            The interaction that sent the message.
+        content : dict
+            The message: ``event`` is "mousemove" or "mouseleave", and
+            ``domain`` has the ``x`` and ``y`` of the cursor on the axes.
+        buffers : list
+            Not used.
+        """
+        domain = content.get("domain", {})
+        x, y = domain.get("x"), domain.get("y")
+        if content.get("event") != "mousemove" or x is None or y is None:
+            # Hidden rather than emptied, so that it keeps its height (it can
+            # wrap onto more than one line) and the buttons under it do not jump.
+            self.cursor_readout.layout.visibility = "hidden"
+            return
+        # Five places of a day is about a second.
+        places = 5 if self.x_axis.value == "BJD" else 4
+        x_text = f"{self._bottom_axis.label} = {x:.{places}f}"
+        # Lines closer than ipywidgets' own spacing, for when it wraps in a
+        # narrow window.
+        self.cursor_readout.value = (
+            f'<div style="line-height: 1.4">{x_text}; {self.quantity.value} = {y:.4f}</div>'
+        )
+        self.cursor_readout.layout.visibility = "visible"
 
     def _redraw(self):
         """Rebuild the marks of the figure from the current controls."""

@@ -1,4 +1,5 @@
 import itertools
+import re
 import warnings
 
 import astropy.units as u
@@ -830,20 +831,123 @@ def test_save_png_uses_title(table, source_list):
 
 
 def test_pan_zoom_button_sets_interaction(table, source_list):
+    """
+    The cursor readout is always the figure's interaction; the button only
+    hands the mouse on from it to pan/zoom, and takes it back.
+    """
     viewer = LightCurveViewer(table, source_list)
     assert viewer.figure.display_toolbar is False
-    assert viewer.figure.interaction is None
+    mouse = viewer.figure.interaction
+    assert type(mouse).__name__ == "MouseInteraction"
+    assert mouse.next is None
     viewer.pan_zoom.value = True
-    interaction = viewer.figure.interaction
+    assert viewer.figure.interaction is mouse
+    interaction = mouse.next
     assert type(interaction).__name__ == "PanZoom"
     assert interaction.scales == {"x": [viewer.x_scale], "y": [viewer.y_scale]}
     viewer.pan_zoom.value = False
-    assert viewer.figure.interaction is None
+    assert viewer.figure.interaction is mouse
+    assert mouse.next is None
     assert list(viewer.view_buttons.children) == [
         viewer.pan_zoom,
         viewer.reset_view,
         viewer.save_png,
     ]
+
+
+def move_mouse(viewer, x, y):
+    """Send the viewer the message the browser sends when the mouse moves to (x, y)."""
+    content = {"event": "mousemove", "pixel": {"x": 10, "y": 20}, "domain": {"x": x, "y": y}}
+    viewer.figure.interaction._handle_custom_msg(content, [])
+
+
+def readout_text(viewer):
+    """The text of the cursor readout, without the HTML around it."""
+    return re.sub("<[^>]*>", "", viewer.cursor_readout.value)
+
+
+def test_cursor_readout_mouse_interaction(table, source_list):
+    """
+    The readout listens for mouse moves and leaves only, in the coordinates
+    of the plot's own scales, and sits between the plot and its buttons.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    mouse = viewer.figure.interaction
+    assert mouse.x_scale is viewer.x_scale
+    assert mouse.y_scale is viewer.y_scale
+    assert mouse.events == ["mousemove", "mouseleave"]
+    assert mouse.move_throttle == 70
+    assert list(viewer.plot.children) == [
+        viewer.figure,
+        viewer.cursor_readout,
+        viewer.view_buttons,
+    ]
+    assert viewer.cursor_readout.value == ""
+
+
+def test_cursor_readout_bjd(table, source_list):
+    """
+    With BJD on the x axis, the readout gives BJD less the offset to five
+    places, labelled as the axis is, and y to four. The UTC is left to the
+    axis along the top.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    viewer.quantity.value = "Relative flux"
+    assert viewer.x_axis.value == "BJD"
+    move_mouse(viewer, 2910.123456, 1.023456)
+    assert readout_text(viewer) == "BJD \u2212 2457000 = 2910.12346; Relative flux = 1.0235"
+
+
+def test_cursor_readout_hours_and_airmass(table, source_list):
+    """
+    For hours since the first image and for airmass, the readout gives x
+    to four places with the label of the axis, and y.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    viewer.quantity.value = "Relative flux"
+    viewer.x_axis.value = "Hours since first image"
+    move_mouse(viewer, 1.234567, 0.98)
+    assert readout_text(viewer) == (
+        "Hours since first image = 1.2346; Relative flux = 0.9800"
+    )
+    viewer.x_axis.value = "Airmass"
+    move_mouse(viewer, 1.25, 0.98)
+    assert readout_text(viewer) == "Airmass = 1.2500; Relative flux = 0.9800"
+
+
+def test_cursor_readout_magnitude_on_reversed_axis(table, source_list):
+    """
+    On a magnitude plot, whose y axis is reversed, the readout gives the
+    magnitude the browser reports, labelled with the quantity shown.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    viewer.quantity.value = "Instrumental magnitude"
+    assert viewer.y_scale.reverse
+    viewer.x_axis.value = "Airmass"
+    move_mouse(viewer, 1.2, 15.12345)
+    assert readout_text(viewer) == "Airmass = 1.2000; Instrumental magnitude = 15.1235"
+
+
+def test_cursor_readout_hidden_when_mouse_leaves(table, source_list):
+    """
+    The readout is hidden, keeping its text and so its height, when the
+    mouse leaves the plot, and also if the browser sends no position (as
+    before there is anything on the axes); it shows again on the next move.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    viewer.x_axis.value = "Airmass"
+    readout = viewer.cursor_readout
+    move_mouse(viewer, 1.2, 15.0)
+    assert readout.layout.visibility == "visible"
+    text = readout.value
+    content = {"event": "mouseleave", "pixel": {"x": 0, "y": 0}, "domain": {"x": 1.2, "y": 15}}
+    viewer.figure.interaction._handle_custom_msg(content, [])
+    assert readout.layout.visibility == "hidden"
+    assert readout.value == text
+    move_mouse(viewer, 1.3, 15.0)
+    assert readout.layout.visibility == "visible"
+    move_mouse(viewer, None, None)
+    assert readout.layout.visibility == "hidden"
 
 
 def test_plot_narrows_and_controls_wrap_in_a_narrow_window(table, source_list):
