@@ -1,16 +1,21 @@
 import html
+import io
 import re
 import warnings
+from pathlib import Path
 
 import ipywidgets as ipw
 import numpy as np
 import astropy.units as u
+from astropy.io import fits
 from astropy.table import Table
+from astropy.visualization import SqrtStretch
 from astropy.time import Time
 from bqplot import Axis, Figure, LinearScale, Lines, PanZoom, Scatter
 from bqplot.colorschemes import CATEGORY10
 from bqplot_image_gl.interacts import MouseInteraction
 from erfa import ErfaError, ErfaWarning
+from PIL import Image, ImageDraw
 
 # Marker names (in the source list) of the stars a student most likely
 # wants to see first. VSX is deliberately not here: a field can have dozens
@@ -36,6 +41,10 @@ PLOT_WIDTH = "650px"
 PLOT_HEIGHT = "450px"
 PLOT_MIN_WIDTH = "250px"
 
+# Width the buttons under the plot need to fit side by side. The picture of
+# a clicked star goes beside them only when there is room for this as well.
+READOUTS_MIN_WIDTH = "310px"
+
 # Least time, in milliseconds, between two cursor positions sent from the
 # browser: each one is a round trip to the kernel. astrowidgets uses the same.
 CURSOR_THROTTLE = 70
@@ -48,6 +57,28 @@ SELECTED_STYLE = {"stroke": "black", "stroke-width": 2}
 
 # File name of the PNG when the plot has no title.
 DEFAULT_PNG_NAME = "light-curve"
+
+# Width and height, in image pixels, of the picture of the star shown when a
+# point is clicked. Odd, so that the star's own pixel is the middle one.
+# Room for the photometry aperture, and some sky around it, at usual seeing.
+CUTOUT_SIZE = 61
+
+# How many screen pixels each image pixel of the cutout is drawn as, so that
+# single pixels can be told apart.
+CUTOUT_ZOOM = 2
+
+# Percentiles of the cutout's own pixels that are drawn black and white. The
+# same as the star cutouts of the image selector use.
+CUTOUT_PERCENTILES = (1, 99.5)
+
+# Endings of the names of FITS files that astropy decompresses as it reads
+# them (see `read_cutout`).
+COMPRESSED_SUFFIXES = (".gz", ".bz2", ".zip")
+
+# Colour of the circle drawn at the photometry aperture, and of the parts of
+# the cutout that are off the edge of the image.
+APERTURE_COLOR = (255, 80, 80)
+OFF_IMAGE_COLOR = (40, 60, 100)
 
 X_AXIS_CHOICES = ("BJD", "Hours since first image", "Airmass")
 
@@ -739,6 +770,164 @@ def default_stars(options, source_list=None):
     return chosen
 
 
+def _first_image_hdu(hdul):
+    """
+    The first HDU of a FITS file that holds a 2-D image.
+
+    Parameters
+    ----------
+    hdul : `astropy.io.fits.HDUList`
+        The opened file.
+
+    Returns
+    -------
+    HDU or None
+        The HDU, or None if no HDU holds a 2-D image.
+    """
+    for hdu in hdul:
+        if hdu.is_image and hdu.header.get("NAXIS") == 2:
+            return hdu
+    return None
+
+
+def read_cutout(path, x, y, size=CUTOUT_SIZE):
+    """
+    Read a square of an image around a star, and only that, from disk.
+
+    Parameters
+    ----------
+    path : str or `os.PathLike`
+        A FITS file. The first HDU that holds a 2-D image is used.
+    x, y : float
+        Pixel position of the star, counted from 0 at the middle of the
+        first pixel, as photutils (and so stellarphot) counts it.
+    size : int, optional
+        Width and height of the square, in pixels.
+
+    Returns
+    -------
+    cutout : numpy.ndarray or None
+        ``size`` by ``size`` float32 pixels, with the star in the pixel at
+        ``size // 2`` in each direction; NaN where the square is off the
+        edge of the image. None if the star itself is off the image or the
+        file has no 2-D image.
+    x, y : float
+        The position of the star in ``cutout``.
+
+    Notes
+    -----
+    Only the rows and columns of the square, clipped at the edges of the
+    image, are read, through ``hdu.section``: a whole 4096 x 4096 frame is
+    never in memory. ``section`` also applies BZERO and BSCALE.
+
+    A compressed file (one whose name ends in a suffix of
+    `COMPRESSED_SUFFIXES`) is decompressed from its start up to the rows
+    wanted. Read a row at a time, as ``section`` reads a square, it would be
+    decompressed again for every row (some 8 s for a 4096 x 4096 image), so
+    the whole width of the square's rows is read in one go (a few tenths of
+    a second, and well under a megabyte) and the columns cut from that.
+    """
+    half = size // 2
+    center_x, center_y = int(np.floor(x + 0.5)), int(np.floor(y + 0.5))
+    x0, y0 = center_x - half, center_y - half
+    with fits.open(path) as hdul:
+        hdu = _first_image_hdu(hdul)
+        if hdu is None:
+            return None, None, None
+        n_y, n_x = hdu.shape
+        if not (0 <= center_x < n_x and 0 <= center_y < n_y):
+            return None, None, None
+        read_x0, read_y0 = max(x0, 0), max(y0, 0)
+        read_x1, read_y1 = min(x0 + size, n_x), min(y0 + size, n_y)
+        cutout = np.full((size, size), np.nan, dtype=np.float32)
+        if Path(path).suffix.lower() in COMPRESSED_SUFFIXES:
+            pixels = hdu.section[read_y0:read_y1, :][:, read_x0:read_x1]
+        else:
+            pixels = hdu.section[read_y0:read_y1, read_x0:read_x1]
+        cutout[read_y0 - y0 : read_y1 - y0, read_x0 - x0 : read_x1 - x0] = pixels
+    return cutout, x - x0, y - y0
+
+
+def cutout_png(cutout, x, y, radius=None, zoom=CUTOUT_ZOOM):
+    """
+    Turn a cutout into a PNG that shows its pixels, the right way up.
+
+    Parameters
+    ----------
+    cutout : numpy.ndarray
+        The pixels, NaN where there are none (off the edge of the image).
+    x, y : float
+        Position of the star in ``cutout``, counted from 0 at the middle of
+        the first pixel.
+    radius : float, optional
+        Radius, in pixels, of the photometry aperture, drawn as a circle
+        around the star. No circle if None or not finite.
+    zoom : int, optional
+        How many pixels of the PNG each pixel of ``cutout`` becomes.
+
+    Returns
+    -------
+    bytes
+        An 8-bit RGB PNG. The `CUTOUT_PERCENTILES` of the finite pixels are
+        black and white (white is the brightest pixel if that percentile is
+        no brighter than black), with a square root stretch between them so that
+        the sky is not lost under a bright star. The first row is at the
+        bottom, as the image viewers of this package draw it. Pixels off
+        the image are `OFF_IMAGE_COLOR`. Each pixel is a square of ``zoom``
+        by ``zoom``, not smoothed.
+    """
+    finite = np.isfinite(cutout)
+    gray = np.zeros(cutout.shape)
+    if finite.any():
+        black, white = np.percentile(cutout[finite], CUTOUT_PERCENTILES)
+        if white <= black:
+            # A star of only a pixel or two on flat sky.
+            white = cutout[finite].max()
+        if white > black:
+            gray = SqrtStretch()(np.clip((cutout - black) / (white - black), 0, 1))
+    rgb = np.repeat(np.nan_to_num(gray * 255).astype(np.uint8)[..., None], 3, axis=2)
+    rgb[~finite] = OFF_IMAGE_COLOR
+    rows = cutout.shape[0]
+    image = Image.fromarray(np.flipud(rgb), mode="RGB")
+    image = image.resize((image.width * zoom, image.height * zoom), Image.NEAREST)
+    if radius is not None and np.isfinite(radius) and radius > 0:
+        # The middle of pixel i is at (i + 0.5) * zoom in the PNG; rows count
+        # up from the bottom.
+        center_x = (x + 0.5) * zoom
+        center_y = (rows - 0.5 - y) * zoom
+        r = radius * zoom
+        ImageDraw.Draw(image).ellipse(
+            [center_x - r, center_y - r, center_x + r, center_y + r], outline=APERTURE_COLOR
+        )
+    buffer = io.BytesIO()
+    image.save(buffer, format="png")
+    return buffer.getvalue()
+
+
+def _pixel_value(column, row):
+    """
+    One value of a column given in pixels, as a plain float.
+
+    Parameters
+    ----------
+    column : `astropy.table.Column` or `astropy.units.Quantity`
+        A column such as ``xcenter`` or ``aperture``.
+    row : int
+        The row.
+
+    Returns
+    -------
+    float or None
+        The value, or None if it is masked, not finite, or has a unit
+        other than pixels.
+    """
+    unit = getattr(column, "unit", None)
+    if unit is not None and unit != u.pix:
+        return None
+    value = _as_float_array(column[row : row + 1])[0]
+    return float(value) if np.isfinite(value) else None
+
+
 class LightCurveViewer(ipw.HBox):
     """
     Interactive light curves: the plot on the left, the controls on the right.
@@ -775,6 +964,16 @@ class LightCurveViewer(ipw.HBox):
         The value and error of the last point clicked, its x, and the image
         file it is from if the point is a single image, under the cursor
         readout; hidden when the plot is redrawn.
+    cutout : `ipywidgets.Image`
+        A picture of the star, from the image file of the last point clicked,
+        with its photometry aperture, beside the readouts and buttons, or
+        under them when the plot is narrow (see `read_cutout` and
+        `cutout_png`). Shown only for a point that is a single image,
+        whose file is in the same folder as the photometry file; hidden, but
+        keeping its place, otherwise. Left out of the layout altogether when
+        there can never be one: when the viewer was given a table rather
+        than a file, or the table has no ``file``, ``xcenter`` or
+        ``ycenter`` column.
     pan_zoom : `ipywidgets.ToggleButton`
         Lets the mouse pan (drag) and zoom (scroll) the plot.
     reset_view : `ipywidgets.Button`
@@ -786,6 +985,8 @@ class LightCurveViewer(ipw.HBox):
     def __init__(self, photometry, source_list=None, **kwargs):
         super().__init__(**kwargs)
         self.table = self._load_photometry(photometry)
+        # The images are taken to be in the folder of the photometry file.
+        self._image_folder = None if isinstance(photometry, Table) else Path(photometry).parent
         if source_list is None or isinstance(source_list, Table):
             self.source_list = source_list
         else:
@@ -881,6 +1082,23 @@ class LightCurveViewer(ipw.HBox):
         self.figure.interaction = self._mouse
         self.cursor_readout = ipw.HTML()
         self.point_readout = ipw.HTML()
+        cutout_pixels = f"{CUTOUT_SIZE * CUTOUT_ZOOM}px"
+        # Its size is fixed, and it is hidden rather than removed, so that
+        # nothing around it moves when it comes and goes.
+        self.cutout = ipw.Image(
+            format="png",
+            layout=ipw.Layout(
+                width=cutout_pixels,
+                height=cutout_pixels,
+                flex="0 0 auto",
+                margin="4px 0 0 8px",
+                visibility="hidden",
+            ),
+        )
+        if self._image_folder is None or not {"file", "xcenter", "ycenter"} <= set(
+            self.table.colnames
+        ):
+            self.cutout.layout.display = "none"
         # What was plotted, for finding the point that is clicked on: one
         # entry per scatter mark (see `_redraw`).
         self._series = []
@@ -907,8 +1125,21 @@ class LightCurveViewer(ipw.HBox):
         self.view_buttons = ipw.HBox([self.pan_zoom, self.reset_view, self.save_png])
         # No wider than PLOT_WIDTH, but free to shrink: a plot of fixed width
         # is cut off on the right when the window is narrower than it is.
+        # The picture of the star goes beside the readouts and buttons, not
+        # under them: it is taller than the readouts, and would push the
+        # buttons down whenever it appeared. The buttons sit at the bottom of
+        # the room it takes, so that they stay put as the text above them
+        # comes, goes and wraps. When the plot is too narrow for the buttons
+        # to fit beside the picture, the picture goes under them instead,
+        # whether or not it is showing, so that it is always in one place.
+        self.readouts = ipw.VBox(
+            [self.cursor_readout, self.point_readout, self.view_buttons],
+            layout=ipw.Layout(
+                flex=f"1 1 {READOUTS_MIN_WIDTH}", min_width="0", justify_content="space-between"
+            ),
+        )
         self.plot = ipw.VBox(
-            [self.figure, self.cursor_readout, self.point_readout, self.view_buttons],
+            [self.figure, ipw.HBox([self.readouts, self.cutout], layout=ipw.Layout(flex_flow="row wrap"))],
             layout=ipw.Layout(flex=f"0 1 {PLOT_WIDTH}", min_width=PLOT_MIN_WIDTH),
         )
 
@@ -1146,7 +1377,7 @@ class LightCurveViewer(ipw.HBox):
                 best = (distance.min(), int(np.argmin(distance)), series)
         if best is None or best[0] > CLICK_TOLERANCE:
             return
-        _, i, (mark, label, values, errors, files) = best
+        _, i, (mark, label, values, errors, files, rows) = best
         for series in self._series:
             series[0].selected = [i] if series[0] is mark else None
         text = f"{self.quantity.value} = {values[i]:.4f}"
@@ -1156,9 +1387,62 @@ class LightCurveViewer(ipw.HBox):
         if files is not None:
             # Escaped: the text is shown as HTML, and a file name can have & or < in it.
             text += f"; file {html.escape(str(files[i]))}"
+            if rows is not None:
+                note = self._show_cutout(files[i], rows[i])
+                if note:
+                    text += f" ({note})"
+        else:
+            self._hide_cutout()
         if len(self._series) > 1:
             text = f"{label}: {text}"
         self._show(self.point_readout, text)
+
+    def _hide_cutout(self):
+        """Hide the picture of the star, keeping its place in the layout."""
+        self.cutout.layout.visibility = "hidden"
+        self.cutout.value = b""
+
+    def _show_cutout(self, file_name, row):
+        """
+        Show the star of one row of the table in its image, if it can be.
+
+        Parameters
+        ----------
+        file_name : str
+            The image file of the row, looked for in the folder of the
+            photometry file.
+        row : int
+            The row of ``self.table``, for the position of the star and the
+            radius of the aperture.
+
+        Returns
+        -------
+        str or None
+            A short note for the click text when there is a file to look
+            for but no picture to show; None otherwise.
+        """
+        self._hide_cutout()
+        if self.cutout.layout.display == "none":
+            return None
+        x = _pixel_value(self.table["xcenter"], row)
+        y = _pixel_value(self.table["ycenter"], row)
+        if x is None or y is None:
+            return "no position of the star in its image"
+        path = self._image_folder / Path(file_name).name
+        if not path.is_file():
+            return "image not found beside the photometry file"
+        try:
+            cutout, x, y = read_cutout(path, x, y)
+        except (OSError, ValueError, TypeError):
+            return "image could not be read"
+        if cutout is None:
+            return "star is not on the image"
+        radius = None
+        if "aperture" in self.table.colnames:
+            radius = _pixel_value(self.table["aperture"], row)
+        self.cutout.value = cutout_png(cutout, x, y, radius)
+        self.cutout.layout.visibility = "visible"
+        return None
 
     def _redraw(self):
         """Rebuild the marks of the figure from the current controls."""
@@ -1171,6 +1455,7 @@ class LightCurveViewer(ipw.HBox):
         # The point clicked on may not be plotted any more. Hidden, not
         # emptied, for the same reason as the cursor readout.
         self.point_readout.layout.visibility = "hidden"
+        self._hide_cutout()
         self._series = []
         if quantity is None or choice is None:
             self._install_marks([])
@@ -1188,6 +1473,8 @@ class LightCurveViewer(ipw.HBox):
         y_all, err_all = quantity_values(data, quantity)
         ids = np.asarray(data["star_id"]).astype(int)
         files_all = np.asarray(data["file"]).astype(str) if "file" in data.colnames else None
+        # Row of the whole table each row of ``data`` is.
+        table_rows_all = np.flatnonzero(in_band)
         if night == ALL_NIGHTS:
             in_night = np.ones(len(data), dtype=bool)
         else:
@@ -1227,6 +1514,7 @@ class LightCurveViewer(ipw.HBox):
             if err is not None:
                 err = err[good]
             files = files_all[rows][good] if files_all is not None else None
+            table_rows = table_rows_all[rows][good]
             color = COLORS[i % len(COLORS)]
             label = next(lab for lab, sid in self.stars.options if sid == star_id)
             if bin_minutes and bin_minutes > 0:
@@ -1243,11 +1531,13 @@ class LightCurveViewer(ipw.HBox):
                     selected_style=SELECTED_STYLE,
                 )
                 faded.append(scatter)
-                self._add_series(scatter, f"{label}, single image", shift, err, files)
+                self._add_series(
+                    scatter, f"{label}, single image", shift, err, files, table_rows
+                )
                 if show_errors:
                     faded.append(self._error_bars(x, y, err, color, UNBINNED_OPACITY))
                 # A bin is of several images, so it has no one file.
-                files = None
+                files = table_rows = None
             x, y, err, star_keys = bin_points(
                 bjd_all[rows][good], x, y, err, star_keys, bin_minutes
             )
@@ -1278,13 +1568,14 @@ class LightCurveViewer(ipw.HBox):
                     shift,
                     None if err is None else err[in_group],
                     None if files is None else files[in_group],
+                    None if table_rows is None else table_rows[in_group],
                 )
             if show_errors:
                 marks.append(self._error_bars(x, y, err, color))
         self._install_marks(faded + marks)
         self.fit_axes()
 
-    def _add_series(self, scatter, label, shift, errors, files=None):
+    def _add_series(self, scatter, label, shift, errors, files=None, rows=None):
         """
         Keep what is needed to show the value of a point of ``scatter`` when it is clicked.
 
@@ -1302,8 +1593,11 @@ class LightCurveViewer(ipw.HBox):
         files : numpy.ndarray or None, optional
             The name of the image file each point is from; None if the
             points are bins of several images or the table has no file names.
+        rows : numpy.ndarray or None, optional
+            The row of the table each point is from; None if the points are
+            bins of several images.
         """
-        self._series.append((scatter, label, scatter.y - shift, errors, files))
+        self._series.append((scatter, label, scatter.y - shift, errors, files, rows))
 
     def _error_bars(self, x, y, err, color, opacity=1.0):
         """

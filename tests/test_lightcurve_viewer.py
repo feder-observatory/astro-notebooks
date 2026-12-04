@@ -5,10 +5,16 @@ import warnings
 import astropy.units as u
 import numpy as np
 import pytest
+from astropy.io import fits
 from astropy.time import Time
 from astropy.table import MaskedColumn, QTable, Table
 
 from astro_notebooks.lightcurve_viewer import (
+    CUTOUT_SIZE,
+    CUTOUT_ZOOM,
+    OFF_IMAGE_COLOR,
+    cutout_png,
+    read_cutout,
     ALL_NIGHTS,
     BJD_OFFSET,
     MARKERS,
@@ -877,12 +883,13 @@ def test_cursor_readout_mouse_interaction(table, source_list):
     assert mouse.y_scale is viewer.y_scale
     assert mouse.events == ["mousemove", "mouseleave", "click"]
     assert mouse.move_throttle == 70
-    assert list(viewer.plot.children) == [
-        viewer.figure,
+    assert viewer.plot.children[0] is viewer.figure
+    assert list(viewer.readouts.children) == [
         viewer.cursor_readout,
         viewer.point_readout,
         viewer.view_buttons,
     ]
+    assert list(viewer.plot.children[1].children) == [viewer.readouts, viewer.cutout]
     assert viewer.cursor_readout.value == ""
 
 
@@ -1022,7 +1029,7 @@ def test_click_nearest_point_in_pixels(table, source_list):
     viewer.x_scale.min, viewer.x_scale.max = 1.0, 2.0
     viewer.y_scale.min, viewer.y_scale.max = 0.0, 0.01
     mark.x, mark.y = np.array([1.5, 1.505]), np.array([0.005, 0.0052])
-    viewer._series = [(mark, "", mark.y, None, None)]
+    viewer._series = [(mark, "", mark.y, None, None, None)]
     # On 500 x 300 pixels: point 0 is 1 pixel right and 6 pixels down;
     # point 1 is 1.5 pixels left and 0 pixels down. Point 0 is nearer
     # in axis units, point 1 on the screen.
@@ -1559,3 +1566,327 @@ def test_viewer_opens_with_a_bjd_of_zero(table, source_list):
     viewer.stars.value = (2,)
     assert viewer.utc_axis.visible is True
 
+
+
+# Size of the test images, made different in x and y so that a mix-up of the
+# two shows.
+IMAGE_SHAPE = (300, 400)  # rows, columns
+
+
+def write_star_image(path, x, y, shape=IMAGE_SHAPE):
+    """
+    Write a FITS image of flat sky with one bright pixel, the star, at
+    (x, y), and a fainter one 10 pixels above it (larger y), so that
+    which way up the cutout is drawn can be checked.
+
+    The data are 16-bit integers with BZERO, as cameras write them, so that
+    the scaling astropy does on reading is exercised as well.
+    """
+    data = np.full(shape, 1000, dtype=np.int32)
+    data[y, x] = 30000
+    if y + 10 < shape[0]:
+        data[y + 10, x] = 15000
+    hdu = fits.PrimaryHDU(data)
+    hdu.scale("int16", bzero=32768)
+    hdu.writeto(path)
+
+
+@pytest.fixture
+def photometry_folder(tmp_path):
+    """
+    A photometry file with two images beside it: in every row star 1 is at
+    (120, 150), well inside the image, and star 2 at (3, 295), next to the
+    left and top edges. The rows of image 2 name a file that is not there.
+    Returns the path of the photometry file.
+    """
+    write_star_image(tmp_path / "image-0.fits", 120, 150)
+    data = np.full(IMAGE_SHAPE, 1000.0, dtype=np.float32)
+    data[295, 3] = 30000
+    # Star 2 is in its own file, so each file has one bright pixel.
+    fits.PrimaryHDU(data).writeto(tmp_path / "image-1.fits")
+    rows = []
+    for image in range(3):
+        for star, (x, y) in ((1, (120.2, 149.8)), (2, (3.0, 295.0))):
+            # Star 2 is looked for in image-1, so its file is that one.
+            file_name = f"image-{image}.fits" if star == 1 or image == 2 else "image-1.fits"
+            rows.append((star, "V", 2459910.0 + image * 0.01, 15.0 + 0.1 * image, 0.01, file_name, x, y, 5.0))
+    table = QTable(
+        rows=rows,
+        names=["star_id", "passband", "bjd", "mag_inst", "mag_error", "file", "xcenter", "ycenter", "aperture"],
+    )
+    for name in ("xcenter", "ycenter", "aperture"):
+        table[name].unit = u.pix
+    path = tmp_path / "photometry.ecsv"
+    table.write(path)
+    return path
+
+
+def file_viewer(path):
+    """A viewer of the photometry file at ``path``, read as a plain table."""
+    from unittest import mock
+
+    with mock.patch("stellarphot.PhotometryData.read", QTable.read):
+        return LightCurveViewer(path)
+
+
+def png_pixels(png):
+    """The RGB pixels of PNG bytes, as an array of rows, top row first."""
+    import io
+
+    from PIL import Image
+
+    return np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
+
+
+def test_read_cutout_centres_the_star(tmp_path):
+    """
+    The star at (120, 150) of the image is the middle pixel of the cutout,
+    and the fainter pixel 10 above it is 10 rows further into the cutout:
+    the known values come back, with BZERO applied.
+    """
+    path = tmp_path / "star.fits"
+    write_star_image(path, 120, 150)
+    cutout, x, y = read_cutout(path, 120.2, 149.8)
+    half = CUTOUT_SIZE // 2
+    assert cutout.shape == (CUTOUT_SIZE, CUTOUT_SIZE)
+    assert cutout[half, half] == 30000
+    assert cutout[half + 10, half] == 15000
+    assert np.median(cutout) == 1000
+    assert (x, y) == pytest.approx((half + 0.2, half - 0.2))
+
+
+def test_read_cutout_reads_only_the_cutout(tmp_path, monkeypatch):
+    """
+    Only the square around the star is asked of the file, through
+    ``hdu.section``, and the full image data are never loaded.
+    """
+    from astropy.io.fits.hdu.image import Section
+
+    asked = []
+    original = Section.__getitem__
+
+    def recording_getitem(self, key):
+        """Note which part of the image was asked for, then read it."""
+        asked.append(key)
+        return original(self, key)
+
+    monkeypatch.setattr(Section, "__getitem__", recording_getitem)
+    path = tmp_path / "star.fits"
+    write_star_image(path, 120, 150)
+    with monkeypatch.context() as m:
+        m.setattr(
+            fits.PrimaryHDU, "data", property(lambda self: pytest.fail("whole image read"))
+        )
+        read_cutout(path, 120, 150)
+    half = CUTOUT_SIZE // 2
+    rows, columns = slice(150 - half, 150 + half + 1), slice(120 - half, 120 + half + 1)
+    assert asked[0] == (rows, columns)
+    # astropy then reads the square a row at a time, and never more.
+    assert all(key[1] == columns and rows.start <= key[0] < rows.stop for key in asked[1:])
+
+
+def test_read_cutout_of_a_gzipped_image(tmp_path):
+    """
+    A gzipped image gives the same cutout as the plain one, star in the
+    middle and edge clipped alike, though its rows are read full width.
+    """
+    import gzip
+
+    plain = tmp_path / "star.fits"
+    write_star_image(plain, 3, 150)
+    zipped = tmp_path / "star.fits.gz"
+    zipped.write_bytes(gzip.compress(plain.read_bytes()))
+    expected, x, y = read_cutout(plain, 3, 150)
+    cutout, zx, zy = read_cutout(zipped, 3, 150)
+    np.testing.assert_array_equal(cutout, expected)
+    assert (zx, zy) == (x, y)
+    assert cutout[CUTOUT_SIZE // 2, CUTOUT_SIZE // 2] == 30000
+
+
+def test_read_cutout_at_the_edge_of_the_image(tmp_path):
+    """
+    A star 3 pixels from the left edge and 4 from the top still ends up in
+    the middle of the cutout; the part of the square off the image is NaN,
+    and only the part on it is read.
+    """
+    path = tmp_path / "edge.fits"
+    data = np.full(IMAGE_SHAPE, 1000.0, dtype=np.float32)
+    data[295, 3] = 30000
+    fits.PrimaryHDU(data).writeto(path)
+    cutout, x, y = read_cutout(path, 3, 295)
+    half = CUTOUT_SIZE // 2
+    assert cutout[half, half] == 30000
+    assert (x, y) == (half, half)
+    # Columns left of x = 0 and rows above y = 299 are off the image.
+    assert np.isnan(cutout[:, : half - 3]).all()
+    assert np.isnan(cutout[half + 5 :, :]).all()
+    assert np.isfinite(cutout[: half + 5, half - 3 :]).all()
+
+
+def test_read_cutout_star_off_the_image_or_no_image(tmp_path):
+    """
+    A star whose position is off the image gives no cutout, and so does a
+    file with no 2-D image; a 2-D image after an empty primary HDU is found.
+    """
+    path = tmp_path / "star.fits"
+    write_star_image(path, 120, 150)
+    assert read_cutout(path, -5, 150)[0] is None
+    assert read_cutout(path, 120, 300)[0] is None
+    table_only = tmp_path / "table.fits"
+    fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(Table({"a": [1]}))]).writeto(table_only)
+    assert read_cutout(table_only, 1, 1)[0] is None
+    extension = tmp_path / "extension.fits"
+    image = np.zeros((50, 60), dtype=np.float32)
+    image[20, 30] = 5
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(image)]).writeto(extension)
+    cutout, _, _ = read_cutout(extension, 30, 20)
+    assert cutout[CUTOUT_SIZE // 2, CUTOUT_SIZE // 2] == 5
+
+
+def test_cutout_png_is_zoomed_flipped_and_levelled():
+    """
+    The PNG is the cutout blown up by the zoom, without smoothing, with the
+    first row at the bottom: the star is white in the middle square, the
+    pixel above the star in the image is above it in the picture, the sky
+    is black, and off-image pixels have their own colour.
+    """
+    cutout = np.full((CUTOUT_SIZE, CUTOUT_SIZE), 1000.0, dtype=np.float32)
+    half = CUTOUT_SIZE // 2
+    cutout[half, half] = 30000
+    cutout[half + 10, half] = 15000
+    cutout[:, :5] = np.nan
+    pixels = png_pixels(cutout_png(cutout, half, half))
+    assert pixels.shape == (CUTOUT_SIZE * CUTOUT_ZOOM, CUTOUT_SIZE * CUTOUT_ZOOM, 3)
+    star = pixels[half * CUTOUT_ZOOM : (half + 1) * CUTOUT_ZOOM, half * CUTOUT_ZOOM : (half + 1) * CUTOUT_ZOOM]
+    assert (star == 255).all()
+    # The fainter pixel, at a larger y, is 10 pixels higher up the picture,
+    # and nothing is 10 pixels lower down.
+    column = half * CUTOUT_ZOOM
+    assert 0 < pixels[(half - 10) * CUTOUT_ZOOM, column, 0] < 255
+    assert pixels[(half + 10) * CUTOUT_ZOOM, column, 0] == 0
+    assert (pixels[0, 20] == 0).all()
+    assert tuple(pixels[0, 0]) == OFF_IMAGE_COLOR
+
+
+def test_cutout_png_draws_the_aperture():
+    """
+    A radius draws a coloured circle of that radius, in image pixels,
+    around the star; without one, the picture is grey only.
+    """
+    cutout = np.full((CUTOUT_SIZE, CUTOUT_SIZE), 1000.0)
+    cutout[30, 30] = 5000
+    plain = png_pixels(cutout_png(cutout, 30, 30))
+    assert (plain[..., 0] == plain[..., 1]).all()
+    circled = png_pixels(cutout_png(cutout, 30, 30, radius=8))
+    coloured = np.argwhere(circled[..., 0] != circled[..., 1])
+    centre = (30.5 * CUTOUT_ZOOM, (CUTOUT_SIZE - 30.5) * CUTOUT_ZOOM)
+    distance = np.hypot(coloured[:, 1] - centre[0], coloured[:, 0] - centre[1])
+    assert distance.size and np.abs(distance - 8 * CUTOUT_ZOOM).max() < 1.5
+
+
+def test_click_shows_the_star_from_its_image(photometry_folder):
+    """
+    Clicking a single-image point of a viewer of a photometry file shows
+    the star of that row in the middle of a picture from its image file,
+    the file being looked for beside the photometry file.
+    """
+    viewer = file_viewer(photometry_folder)
+    assert viewer.cutout.layout.display != "none"
+    assert viewer.cutout.layout.visibility == "hidden"
+    viewer.stars.value = (1,)
+    mark = viewer.figure.marks[0]
+    click(viewer, mark.x[0], mark.y[0])
+    assert viewer.cutout.layout.visibility == "visible"
+    pixels = png_pixels(viewer.cutout.value)
+    half = CUTOUT_SIZE // 2
+    middle = pixels[half * CUTOUT_ZOOM + 1, half * CUTOUT_ZOOM + 1]
+    assert (middle == 255).all()
+    assert "not found" not in point_text(viewer)
+
+
+def test_click_on_a_star_at_the_edge(photometry_folder):
+    """
+    A star near the corner of its image is still in the middle of the
+    picture, with the part off the image in its own colour.
+    """
+    viewer = file_viewer(photometry_folder)
+    viewer.stars.value = (2,)
+    mark = viewer.figure.marks[0]
+    click(viewer, mark.x[0], mark.y[0])
+    pixels = png_pixels(viewer.cutout.value)
+    half = CUTOUT_SIZE // 2
+    assert (pixels[half * CUTOUT_ZOOM + 1, half * CUTOUT_ZOOM + 1] == 255).all()
+    assert tuple(pixels[0, 0]) == OFF_IMAGE_COLOR
+
+
+def test_missing_image_says_so_and_shows_nothing(photometry_folder):
+    """
+    A point whose image file is not beside the photometry file shows no
+    picture, and the click text says the image was not found; clicking a
+    point whose image is there afterwards shows it again.
+    """
+    viewer = file_viewer(photometry_folder)
+    viewer.stars.value = (1,)
+    mark = viewer.figure.marks[0]
+    click(viewer, mark.x[2], mark.y[2])
+    assert point_text(viewer).endswith(
+        "; file image-2.fits (image not found beside the photometry file)"
+    )
+    assert viewer.cutout.layout.visibility == "hidden"
+    assert viewer.cutout.value == b""
+    click(viewer, mark.x[0], mark.y[0])
+    assert viewer.cutout.layout.visibility == "visible"
+
+
+def test_binned_point_and_redraw_hide_the_picture(photometry_folder):
+    """
+    A binned point is several images, so clicking it shows no picture,
+    and takes away the one shown before; redrawing the plot hides it too.
+    """
+    viewer = file_viewer(photometry_folder)
+    viewer.stars.value = (1,)
+    viewer.bin_minutes.value = 60
+    faded, binned = [m for m in viewer.figure.marks if type(m).__name__ == "Scatter"]
+    click(viewer, faded.x[0], faded.y[0])
+    assert viewer.cutout.layout.visibility == "visible"
+    click(viewer, binned.x[0], binned.y[0])
+    assert viewer.cutout.layout.visibility == "hidden"
+    click(viewer, faded.x[0], faded.y[0])
+    assert viewer.cutout.layout.visibility == "visible"
+    viewer.bin_minutes.value = 0
+    assert viewer.cutout.layout.visibility == "hidden"
+    assert viewer.cutout.value == b""
+
+
+def test_no_picture_for_a_table_in_memory(table, source_list):
+    """
+    A viewer given a table rather than a file has no folder to look for
+    images in, so the picture is left out of the layout and a click on a
+    point with a file name shows none and says nothing about it.
+    """
+    table["file"] = [f"image-{row}.fits" for row in range(len(table))]
+    table["xcenter"] = 10 * u.pix
+    table["ycenter"] = 10 * u.pix
+    viewer = LightCurveViewer(table, source_list)
+    assert viewer.cutout.layout.display == "none"
+    mark = viewer.figure.marks[0]
+    click(viewer, mark.x[0], mark.y[0])
+    assert viewer.cutout.layout.visibility == "hidden"
+    assert point_text(viewer).endswith(".fits")
+
+
+def test_picture_keeps_its_place_and_size(photometry_folder):
+    """
+    The picture has a fixed size and is hidden rather than removed, so
+    nothing moves when it comes and goes; it sits beside the readouts and
+    buttons, which keep their room, and goes under them when the plot is
+    too narrow for both (the row wraps).
+    """
+    viewer = file_viewer(photometry_folder)
+    side = f"{CUTOUT_SIZE * CUTOUT_ZOOM}px"
+    assert (viewer.cutout.layout.width, viewer.cutout.layout.height) == (side, side)
+    assert viewer.cutout.layout.flex == "0 0 auto"
+    row = viewer.plot.children[1]
+    assert row.layout.flex_flow == "row wrap"
+    assert viewer.readouts.layout.flex == "1 1 310px"
+    assert viewer.readouts.layout.justify_content == "space-between"
