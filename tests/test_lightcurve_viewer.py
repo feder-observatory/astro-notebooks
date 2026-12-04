@@ -875,11 +875,12 @@ def test_cursor_readout_mouse_interaction(table, source_list):
     mouse = viewer.figure.interaction
     assert mouse.x_scale is viewer.x_scale
     assert mouse.y_scale is viewer.y_scale
-    assert mouse.events == ["mousemove", "mouseleave"]
+    assert mouse.events == ["mousemove", "mouseleave", "click"]
     assert mouse.move_throttle == 70
     assert list(viewer.plot.children) == [
         viewer.figure,
         viewer.cursor_readout,
+        viewer.point_readout,
         viewer.view_buttons,
     ]
     assert viewer.cursor_readout.value == ""
@@ -948,6 +949,152 @@ def test_cursor_readout_hidden_when_mouse_leaves(table, source_list):
     assert readout.layout.visibility == "visible"
     move_mouse(viewer, None, None)
     assert readout.layout.visibility == "hidden"
+
+
+def click(viewer, x, y, width=500, height=300):
+    """
+    Send the viewer the message the browser sends for a click at (x, y).
+
+    The pixels are worked out as the browser would for a plot area of
+    ``width`` by ``height`` pixels showing the current ranges of the axes.
+    """
+    xs, ys = viewer.x_scale, viewer.y_scale
+    pixel_x = (x - xs.min) / (xs.max - xs.min) * width
+    from_top = y - ys.min if ys.reverse else ys.max - y
+    pixel_y = from_top / (ys.max - ys.min) * height
+    content = {"event": "click", "pixel": {"x": pixel_x, "y": pixel_y}, "domain": {"x": x, "y": y}}
+    viewer.figure.interaction._handle_custom_msg(content, [])
+
+
+def point_text(viewer):
+    """The text under the plot about the point clicked, without the HTML around it."""
+    return re.sub("<[^>]*>", "", viewer.point_readout.value)
+
+
+def test_click_on_point_shows_value_error_and_bjd(table, source_list):
+    """
+    A click a few pixels from a point gives the point's own value, its
+    error, and its BJD less the offset (2459910.52, in the R band). The
+    point is marked as selected.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    assert viewer.quantity.value == "Instrumental magnitude"
+    assert viewer.point_readout.value == ""
+    mark = viewer.figure.marks[0]
+    x, y = mark.x[2], mark.y[2]
+    assert x == pytest.approx(2459910.52 - BJD_OFFSET)
+    # 3 pixels right of the point, on a 500 pixel wide plot
+    click(viewer, x + 3 / 500 * (viewer.x_scale.max - viewer.x_scale.min), y)
+    assert point_text(viewer) == (
+        f"Instrumental magnitude = {y:.4f} \u00b1 0.0100 at BJD \u2212 2457000 = 2910.52000"
+    )
+    assert viewer.point_readout.layout.visibility == "visible"
+    assert mark.selected == [2]
+
+
+def test_click_away_from_points_does_nothing(table, source_list):
+    """
+    A click more than the tolerance from every point changes nothing: the
+    last point clicked is still shown.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    viewer.x_axis.value = "Airmass"
+    mark = viewer.figure.marks[0]
+    click(viewer, mark.x[1], mark.y[1])
+    text = viewer.point_readout.value
+    assert text
+    # 20 pixels below the point, on a 300 pixel high plot
+    span = viewer.y_scale.max - viewer.y_scale.min
+    click(viewer, mark.x[4], mark.y[4] + 20 / 300 * span)
+    assert viewer.point_readout.value == text
+    assert mark.selected == [1]
+
+
+def test_click_nearest_point_in_pixels(table, source_list):
+    """
+    Of two points, the one nearer on the screen is picked, even when the
+    other is nearer in the units of the axes.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    viewer.x_axis.value = "Airmass"
+    viewer.quantity.value = "Relative flux"
+    mark = viewer.figure.marks[0]
+    viewer.x_scale.min, viewer.x_scale.max = 1.0, 2.0
+    viewer.y_scale.min, viewer.y_scale.max = 0.0, 0.01
+    mark.x, mark.y = np.array([1.5, 1.505]), np.array([0.005, 0.0052])
+    viewer._series = [(mark, "", mark.y, None, None)]
+    # On 500 x 300 pixels: point 0 is 1 pixel right and 6 pixels down;
+    # point 1 is 1.5 pixels left and 0 pixels down. Point 0 is nearer
+    # in axis units, point 1 on the screen.
+    click(viewer, 1.502, 0.0052)
+    assert mark.selected == [1]
+    assert point_text(viewer) == "Relative flux = 0.0052 at Airmass = 1.5050"
+
+
+def test_click_names_the_series_and_leaves_out_the_offset(table, source_list):
+    """
+    With more than one star, and binned points over single images, the
+    text says which the point belongs to; its value is the one measured,
+    not where the offset has moved it on the plot.
+    """
+    viewer = LightCurveViewer(table, source_list)
+    viewer.x_axis.value = "Airmass"
+    viewer.stars.value = (2, 3)
+    viewer.offset.value = 0.5
+    scatters = [m for m in viewer.figure.marks if type(m).__name__ == "Scatter"]
+    second = scatters[1]
+    measured = second.y[0] + 0.5  # moved up the screen: magnitudes go down
+    click(viewer, second.x[0], second.y[0])
+    assert point_text(viewer).startswith(f"  3 TESS Targets: Instrumental magnitude = {measured:.4f} ")
+    viewer.bin_minutes.value = 30
+    faded = viewer.figure.marks[0]
+    click(viewer, faded.x[0], faded.y[0])
+    assert point_text(viewer).startswith("  2 APASS comparison, single image: ")
+
+
+def test_click_gives_the_file_of_a_single_image_but_not_of_a_bin(table, source_list):
+    """
+    When the table has a file column, a click on a point that is one image
+    ends with the name of that image's file (here the fourth image of star 2
+    in R, counting past the six of star 2 in V), written so that an & in the
+    name shows as an &. A click on a binned point names no file, since the
+    bin is an average of several images; the single images behind the bins
+    still do. The fixture table has no file column, and other tests show
+    that no file is named then.
+    """
+    table["file"] = [f"m&m-{row:03d}.fit" for row in range(len(table))]
+    in_r = np.flatnonzero((table["star_id"] == 2) & (table["passband"] == "R"))
+    viewer = LightCurveViewer(table, source_list)
+    viewer.passband.value = "R"
+    viewer.stars.value = (2,)
+    mark = viewer.figure.marks[0]
+    click(viewer, mark.x[3], mark.y[3])
+    assert point_text(viewer).endswith(f"; file m&amp;m-{in_r[3]:03d}.fit")
+    assert f"; file m&amp;m-{in_r[3]:03d}.fit" in viewer.point_readout.value
+
+    viewer.bin_minutes.value = 30
+    faded, binned = [m for m in viewer.figure.marks if type(m).__name__ == "Scatter"]
+    click(viewer, binned.x[0], binned.y[0])
+    assert "file" not in point_text(viewer)
+    click(viewer, faded.x[5], faded.y[5])
+    assert point_text(viewer).endswith(f"; file m&amp;m-{in_r[5]:03d}.fit")
+
+
+def test_click_point_without_error_and_cleared_on_redraw(source_list):
+    """
+    A quantity with no error column gives the value alone; plotting
+    something else hides the text, since that point may be gone.
+    """
+    viewer = LightCurveViewer(make_table(drop=["mag_error"]), source_list)
+    viewer.x_axis.value = "Airmass"
+    mark = viewer.figure.marks[0]
+    click(viewer, mark.x[0], mark.y[0])
+    assert point_text(viewer) == (
+        f"Instrumental magnitude = {mark.y[0]:.4f} at Airmass = {mark.x[0]:.4f}"
+    )
+    viewer.x_axis.value = "BJD"
+    assert viewer.point_readout.layout.visibility == "hidden"
+    assert viewer._series and viewer._series[0][0] is viewer.figure.marks[0]
 
 
 def test_plot_narrows_and_controls_wrap_in_a_narrow_window(table, source_list):

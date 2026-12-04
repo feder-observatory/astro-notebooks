@@ -1,3 +1,4 @@
+import html
 import re
 import warnings
 
@@ -38,6 +39,12 @@ PLOT_MIN_WIDTH = "250px"
 # Least time, in milliseconds, between two cursor positions sent from the
 # browser: each one is a round trip to the kernel. astrowidgets uses the same.
 CURSOR_THROTTLE = 70
+
+# How far, in pixels, a click can be from a point and still pick it.
+CLICK_TOLERANCE = 10
+
+# How the point last clicked on is marked.
+SELECTED_STYLE = {"stroke": "black", "stroke-width": 2}
 
 # File name of the PNG when the plot has no title.
 DEFAULT_PNG_NAME = "light-curve"
@@ -764,6 +771,10 @@ class LightCurveViewer(ipw.HBox):
     cursor_readout : `ipywidgets.HTML`
         The x and y of the mouse cursor over the plot, in the units of the
         axes, just under the plot; hidden when the cursor leaves the plot.
+    point_readout : `ipywidgets.HTML`
+        The value and error of the last point clicked, its x, and the image
+        file it is from if the point is a single image, under the cursor
+        readout; hidden when the plot is redrawn.
     pan_zoom : `ipywidgets.ToggleButton`
         Lets the mouse pan (drag) and zoom (scroll) the plot.
     reset_view : `ipywidgets.Button`
@@ -863,12 +874,16 @@ class LightCurveViewer(ipw.HBox):
         self._mouse = MouseInteraction(
             x_scale=self.x_scale,
             y_scale=self.y_scale,
-            events=["mousemove", "mouseleave"],
+            events=["mousemove", "mouseleave", "click"],
             move_throttle=CURSOR_THROTTLE,
         )
         self._mouse.on_msg(self._on_mouse)
         self.figure.interaction = self._mouse
         self.cursor_readout = ipw.HTML()
+        self.point_readout = ipw.HTML()
+        # What was plotted, for finding the point that is clicked on: one
+        # entry per scatter mark (see `_redraw`).
+        self._series = []
         button_layout = ipw.Layout(width="auto")
         self.pan_zoom = ipw.ToggleButton(
             value=False,
@@ -893,7 +908,7 @@ class LightCurveViewer(ipw.HBox):
         # No wider than PLOT_WIDTH, but free to shrink: a plot of fixed width
         # is cut off on the right when the window is narrower than it is.
         self.plot = ipw.VBox(
-            [self.figure, self.cursor_readout, self.view_buttons],
+            [self.figure, self.cursor_readout, self.point_readout, self.view_buttons],
             layout=ipw.Layout(flex=f"0 1 {PLOT_WIDTH}", min_width=PLOT_MIN_WIDTH),
         )
 
@@ -1063,20 +1078,87 @@ class LightCurveViewer(ipw.HBox):
         """
         domain = content.get("domain", {})
         x, y = domain.get("x"), domain.get("y")
-        if content.get("event") != "mousemove" or x is None or y is None:
+        event = content.get("event")
+        if event == "click":
+            if x is not None and y is not None:
+                self._pick_point(x, y, content.get("pixel", {}))
+            return
+        if event != "mousemove" or x is None or y is None:
             # Hidden rather than emptied, so that it keeps its height (it can
             # wrap onto more than one line) and the buttons under it do not jump.
             self.cursor_readout.layout.visibility = "hidden"
             return
-        # Five places of a day is about a second.
-        places = 5 if self.x_axis.value == "BJD" else 4
-        x_text = f"{self._bottom_axis.label} = {x:.{places}f}"
+        self._show(self.cursor_readout, f"{self._x_text(x)}; {self.quantity.value} = {y:.4f}")
+
+    @staticmethod
+    def _show(readout, text):
+        """Put ``text`` in ``readout`` and make sure it can be seen."""
         # Lines closer than ipywidgets' own spacing, for when it wraps in a
         # narrow window.
-        self.cursor_readout.value = (
-            f'<div style="line-height: 1.4">{x_text}; {self.quantity.value} = {y:.4f}</div>'
-        )
-        self.cursor_readout.layout.visibility = "visible"
+        readout.value = f'<div style="line-height: 1.4">{text}</div>'
+        readout.layout.visibility = "visible"
+
+    def _x_text(self, x):
+        """
+        The x value written out with the label of the x axis.
+
+        Parameters
+        ----------
+        x : float
+            A value on the x axis.
+
+        Returns
+        -------
+        str
+            The label and the value: BJD to five decimal places, anything
+            else to four.
+        """
+        # Five places of a day is about a second.
+        places = 5 if self.x_axis.value == "BJD" else 4
+        return f"{self._bottom_axis.label} = {x:.{places}f}"
+
+    def _pick_point(self, x, y, pixel):
+        """
+        Show the value of the plotted point nearest a click, if one is close.
+
+        Parameters
+        ----------
+        x, y : float
+            Where the click was, on the axes.
+        pixel : dict
+            Where the click was in pixels, ``x`` from the left of the plot and
+            ``y`` from the top.
+        """
+        # The browser does not say how big the plot is, but the click is as
+        # many pixels from the left (top) edge as its x (y) is from the end
+        # of the axis there, which gives the pixels per unit of each axis.
+        y_top = self.y_scale.min if self.y_scale.reverse else self.y_scale.max
+        try:
+            x_scale = pixel["x"] / (x - self.x_scale.min)
+            y_scale = pixel["y"] / abs(y - y_top)
+        except (KeyError, TypeError, ZeroDivisionError):
+            return
+        best = None
+        for series in self._series:
+            mark = series[0]
+            distance = np.hypot((mark.x - x) * x_scale, (mark.y - y) * y_scale)
+            if distance.size and (best is None or distance.min() < best[0]):
+                best = (distance.min(), int(np.argmin(distance)), series)
+        if best is None or best[0] > CLICK_TOLERANCE:
+            return
+        _, i, (mark, label, values, errors, files) = best
+        for series in self._series:
+            series[0].selected = [i] if series[0] is mark else None
+        text = f"{self.quantity.value} = {values[i]:.4f}"
+        if errors is not None and np.isfinite(errors[i]):
+            text += f" \u00b1 {errors[i]:.4f}"
+        text += f" at {self._x_text(mark.x[i])}"
+        if files is not None:
+            # Escaped: the text is shown as HTML, and a file name can have & or < in it.
+            text += f"; file {html.escape(str(files[i]))}"
+        if len(self._series) > 1:
+            text = f"{label}: {text}"
+        self._show(self.point_readout, text)
 
     def _redraw(self):
         """Rebuild the marks of the figure from the current controls."""
@@ -1086,6 +1168,10 @@ class LightCurveViewer(ipw.HBox):
         choice = self.x_axis.value
         selected = list(self.stars.value)
         self.figure.title = self.title.value
+        # The point clicked on may not be plotted any more. Hidden, not
+        # emptied, for the same reason as the cursor readout.
+        self.point_readout.layout.visibility = "hidden"
+        self._series = []
         if quantity is None or choice is None:
             self._install_marks([])
             return
@@ -1101,6 +1187,7 @@ class LightCurveViewer(ipw.HBox):
         # median over every night, not only the night on show.
         y_all, err_all = quantity_values(data, quantity)
         ids = np.asarray(data["star_id"]).astype(int)
+        files_all = np.asarray(data["file"]).astype(str) if "file" in data.colnames else None
         if night == ALL_NIGHTS:
             in_night = np.ones(len(data), dtype=bool)
         else:
@@ -1131,35 +1218,39 @@ class LightCurveViewer(ipw.HBox):
             x = x_all[rows]
             # The y axis of a magnitude plot is reversed, so subtract to
             # move each successive star up on the screen.
-            shift = i * self.offset.value
-            y = y_all[rows] - shift if is_magnitude else y_all[rows] + shift
+            shift = -i * self.offset.value if is_magnitude else i * self.offset.value
+            y = y_all[rows] + shift
             err = err_all[rows] if err_all is not None else None
             good = np.isfinite(x) & np.isfinite(y)
             x, y = x[good], y[good]
             star_keys = keys[rows][good]
             if err is not None:
                 err = err[good]
+            files = files_all[rows][good] if files_all is not None else None
             color = COLORS[i % len(COLORS)]
+            label = next(lab for lab, sid in self.stars.options if sid == star_id)
             if bin_minutes and bin_minutes > 0:
                 # Every image stays on the plot, faded, behind the bins.
-                faded.append(
-                    Scatter(
-                        x=x,
-                        y=y,
-                        scales={"x": self.x_scale, "y": self.y_scale},
-                        colors=[color],
-                        opacities=[UNBINNED_OPACITY],
-                        marker=MARKERS[0],
-                        display_legend=False,
-                        default_size=16,
-                    )
+                scatter = Scatter(
+                    x=x,
+                    y=y,
+                    scales={"x": self.x_scale, "y": self.y_scale},
+                    colors=[color],
+                    opacities=[UNBINNED_OPACITY],
+                    marker=MARKERS[0],
+                    display_legend=False,
+                    default_size=16,
+                    selected_style=SELECTED_STYLE,
                 )
+                faded.append(scatter)
+                self._add_series(scatter, f"{label}, single image", shift, err, files)
                 if show_errors:
                     faded.append(self._error_bars(x, y, err, color, UNBINNED_OPACITY))
+                # A bin is of several images, so it has no one file.
+                files = None
             x, y, err, star_keys = bin_points(
                 bjd_all[rows][good], x, y, err, star_keys, bin_minutes
             )
-            label = next(lab for lab, sid in self.stars.options if sid == star_id)
             if night_marker:
                 groups = [
                     (star_keys == key, f"{label}, {night_label(key)}", marker)
@@ -1178,12 +1269,41 @@ class LightCurveViewer(ipw.HBox):
                     marker=marker,
                     display_legend=True,
                     default_size=24,
+                    selected_style=SELECTED_STYLE,
                 )
                 marks.append(scatter)
+                self._add_series(
+                    scatter,
+                    group_label,
+                    shift,
+                    None if err is None else err[in_group],
+                    None if files is None else files[in_group],
+                )
             if show_errors:
                 marks.append(self._error_bars(x, y, err, color))
         self._install_marks(faded + marks)
         self.fit_axes()
+
+    def _add_series(self, scatter, label, shift, errors, files=None):
+        """
+        Keep what is needed to show the value of a point of ``scatter`` when it is clicked.
+
+        Parameters
+        ----------
+        scatter : `bqplot.Scatter`
+            The plotted points.
+        label : str
+            Which star (and night, or single images) they are.
+        shift : float
+            How far the points were moved up or down by the offset; the value
+            shown is the one measured, without it.
+        errors : numpy.ndarray or None
+            The error of each point, or None if there are none.
+        files : numpy.ndarray or None, optional
+            The name of the image file each point is from; None if the
+            points are bins of several images or the table has no file names.
+        """
+        self._series.append((scatter, label, scatter.y - shift, errors, files))
 
     def _error_bars(self, x, y, err, color, opacity=1.0):
         """
