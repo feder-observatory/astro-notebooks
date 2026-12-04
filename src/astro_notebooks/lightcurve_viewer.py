@@ -55,6 +55,13 @@ CLICK_TOLERANCE = 10
 # How the point last clicked on is marked.
 SELECTED_STYLE = {"stroke": "black", "stroke-width": 2}
 
+# How a point left out of the averages is drawn: a grey cross, with no error
+# bar, so that it stands apart from the points of every star.
+EXCLUDED_COLOR = "gray"
+EXCLUDED_MARKER = "cross"
+# Bigger than the other points (24), since a thin grey cross is easy to miss.
+EXCLUDED_SIZE = 48
+
 # File name of the PNG when the plot has no title.
 DEFAULT_PNG_NAME = "light-curve"
 
@@ -499,7 +506,7 @@ class _TickValuesLastAxis(Axis):
         super().send_state(key)
 
 
-def bin_points(bjd, x, y, err, keys, bin_minutes):
+def bin_points(bjd, x, y, err, keys, bin_minutes, night_starts=None):
     """
     Average the points of one star into bins of time.
 
@@ -516,6 +523,11 @@ def bin_points(bjd, x, y, err, keys, bin_minutes):
     bin_minutes : float
         Width of a bin in minutes. Zero or less means no binning, and the
         points are given back as they are.
+    night_starts : dict, optional
+        The time, in days, the bins of each night start at, by night key.
+        For a night not in it, the first time of the night in ``bjd``. The
+        viewer gives the first image of each night including the points left
+        out of the averages, so that leaving one out does not move the bins.
 
     Returns
     -------
@@ -525,7 +537,7 @@ def bin_points(bjd, x, y, err, keys, bin_minutes):
         ``err`` was None) is the error of that mean, the errors of the points
         added in quadrature and divided by their number; it is NaN if any
         point in the bin has no error. Bins start at the first image of each
-        night of the star.
+        night of the star, unless ``night_starts`` says otherwise.
     """
     if not bin_minutes or bin_minutes <= 0:
         return x, y, err, keys
@@ -540,7 +552,7 @@ def bin_points(bjd, x, y, err, keys, bin_minutes):
     night_start = {}
     for key in np.unique(keys):
         in_night = keys == key
-        night_start[key] = bjd[in_night].min()
+        night_start[key] = (night_starts or {}).get(key, bjd[in_night].min())
         index[in_night] = np.floor(
             (bjd[in_night] - night_start[key]) / width
         ).astype(np.int64)
@@ -974,6 +986,18 @@ class LightCurveViewer(ipw.HBox):
         there can never be one: when the viewer was given a table rather
         than a file, or the table has no ``file``, ``xcenter`` or
         ``ycenter`` column.
+    exclude_point : `ipywidgets.Button`
+        Leaves the single-image point last clicked out of the averages of
+        the binned points, or, if it is already left out, puts it back. It
+        is disabled unless a single-image point is selected.
+    include_all : `ipywidgets.Button`
+        Puts every point that was left out back into the averages. It is
+        disabled when no point is left out.
+    excluded_rows : set of int
+        The rows of ``table`` (each one star in one image) left out of the
+        averages. They stay left out whatever is plotted, for as long as the
+        viewer lasts; nothing is saved. They are drawn as grey crosses with
+        no error bar.
     pan_zoom : `ipywidgets.ToggleButton`
         Lets the mouse pan (drag) and zoom (scroll) the plot.
     reset_view : `ipywidgets.Button`
@@ -1102,7 +1126,24 @@ class LightCurveViewer(ipw.HBox):
         # What was plotted, for finding the point that is clicked on: one
         # entry per scatter mark (see `_redraw`).
         self._series = []
+        self.excluded_rows = set()
+        # The row of the table of the single-image point last clicked, or
+        # None when none is selected.
+        self._selected_row = None
         button_layout = ipw.Layout(width="auto")
+        self.exclude_point = ipw.Button(
+            description="Exclude point",
+            tooltip="Leave the point you clicked out of the averages of the binned points",
+            disabled=True,
+            layout=button_layout,
+        )
+        self.include_all = ipw.Button(
+            description="Include all points",
+            tooltip="Put every excluded point back into the averages",
+            disabled=True,
+            layout=button_layout,
+        )
+        self.exclude_buttons = ipw.HBox([self.exclude_point, self.include_all])
         self.pan_zoom = ipw.ToggleButton(
             value=False,
             description="Pan/zoom",
@@ -1133,7 +1174,7 @@ class LightCurveViewer(ipw.HBox):
         # to fit beside the picture, the picture goes under them instead,
         # whether or not it is showing, so that it is always in one place.
         self.readouts = ipw.VBox(
-            [self.cursor_readout, self.point_readout, self.view_buttons],
+            [self.cursor_readout, self.point_readout, self.exclude_buttons, self.view_buttons],
             layout=ipw.Layout(
                 flex=f"1 1 {READOUTS_MIN_WIDTH}", min_width="0", justify_content="space-between"
             ),
@@ -1188,6 +1229,8 @@ class LightCurveViewer(ipw.HBox):
         # does.
         self.x_scale.observe(lambda change: self._update_time_ticks(), names=["min", "max"])
         self.reset_view.on_click(lambda button: self.fit_axes())
+        self.exclude_point.on_click(lambda button: self._toggle_exclusion())
+        self.include_all.on_click(lambda button: self._include_all())
         self.save_png.on_click(
             lambda button: self.figure.save_png(png_file_name(self.title.value))
         )
@@ -1377,9 +1420,31 @@ class LightCurveViewer(ipw.HBox):
                 best = (distance.min(), int(np.argmin(distance)), series)
         if best is None or best[0] > CLICK_TOLERANCE:
             return
-        _, i, (mark, label, values, errors, files, rows) = best
-        for series in self._series:
-            series[0].selected = [i] if series[0] is mark else None
+        self._select(best[2], best[1])
+
+    def _select(self, series, i):
+        """
+        Outline one plotted point, and show what it is under the plot.
+
+        Parameters
+        ----------
+        series : tuple
+            The entry of ``self._series`` the point is in.
+        i : int
+            Which point of it.
+        """
+        mark, label, values, errors, files, rows = series
+        self._selected_row = None if rows is None else int(rows[i])
+        excluded = self._selected_row in self.excluded_rows
+        self.exclude_point.disabled = self._selected_row is None
+        self.exclude_point.description = "Include point" if excluded else "Exclude point"
+        self.exclude_point.tooltip = (
+            "Put the point you clicked back into the averages of the binned points"
+            if excluded
+            else "Leave the point you clicked out of the averages of the binned points"
+        )
+        for other in self._series:
+            other[0].selected = [i] if other[0] is mark else None
         text = f"{self.quantity.value} = {values[i]:.4f}"
         if errors is not None and np.isfinite(errors[i]):
             text += f" \u00b1 {errors[i]:.4f}"
@@ -1393,9 +1458,51 @@ class LightCurveViewer(ipw.HBox):
                     text += f" ({note})"
         else:
             self._hide_cutout()
+        if excluded:
+            text += "; excluded from the averages"
         if len(self._series) > 1:
             text = f"{label}: {text}"
         self._show(self.point_readout, text)
+
+    def _toggle_exclusion(self):
+        """
+        Leave the selected point out of the averages, or put it back.
+
+        The plot is drawn again, and the same point selected afterwards, so
+        that it can be seen to have changed.
+        """
+        row = self._selected_row
+        if row is None:
+            return
+        self.excluded_rows ^= {row}
+        self._redraw()
+        self._reselect(row)
+
+    def _include_all(self):
+        """Put every excluded point back into the averages, keeping the selection."""
+        row = self._selected_row
+        self.excluded_rows = set()
+        self._redraw()
+        self._reselect(row)
+
+    def _reselect(self, row):
+        """
+        Select the plotted single-image point of a row of the table again.
+
+        Parameters
+        ----------
+        row : int or None
+            The row; nothing is selected if it is None or not plotted.
+        """
+        if row is None:
+            return
+        for series in self._series:
+            rows = series[5]
+            if rows is not None:
+                found = np.flatnonzero(rows == row)
+                if found.size:
+                    self._select(series, int(found[0]))
+                    return
 
     def _hide_cutout(self):
         """Hide the picture of the star, keeping its place in the layout."""
@@ -1457,6 +1564,10 @@ class LightCurveViewer(ipw.HBox):
         self.point_readout.layout.visibility = "hidden"
         self._hide_cutout()
         self._series = []
+        self._selected_row = None
+        self.exclude_point.disabled = True
+        self.exclude_point.description = "Exclude point"
+        self.include_all.disabled = not self.excluded_rows
         if quantity is None or choice is None:
             self._install_marks([])
             return
@@ -1500,6 +1611,8 @@ class LightCurveViewer(ipw.HBox):
         marks = []
         # Unbinned points, drawn first so that every star's bins are on top.
         faded = []
+        # Excluded points, drawn last so that they are not hidden under bins.
+        excluded = []
         for i, star_id in enumerate(selected):
             rows = (ids == star_id) & in_night
             x = x_all[rows]
@@ -1515,8 +1628,47 @@ class LightCurveViewer(ipw.HBox):
                 err = err[good]
             files = files_all[rows][good] if files_all is not None else None
             table_rows = table_rows_all[rows][good]
+            bjd = bjd_all[rows][good]
             color = COLORS[i % len(COLORS)]
             label = next(lab for lab, sid in self.stars.options if sid == star_id)
+            # Points left out of the averages are drawn on their own, as grey
+            # crosses with no error bar, and everything below goes on
+            # without them.
+            out = np.isin(table_rows, list(self.excluded_rows))
+            # The bins start where they would with every point in.
+            timed = np.isfinite(bjd)
+            night_starts = {
+                key: bjd[timed & (star_keys == key)].min()
+                for key in np.unique(star_keys[timed])
+            }
+            if out.any():
+                scatter = Scatter(
+                    x=x[out],
+                    y=y[out],
+                    scales={"x": self.x_scale, "y": self.y_scale},
+                    colors=[EXCLUDED_COLOR],
+                    marker=EXCLUDED_MARKER,
+                    display_legend=False,
+                    default_size=EXCLUDED_SIZE,
+                    selected_style=SELECTED_STYLE,
+                )
+                excluded.append(scatter)
+                self._add_series(
+                    scatter,
+                    f"{label}, excluded",
+                    shift,
+                    None if err is None else err[out],
+                    None if files is None else files[out],
+                    table_rows[out],
+                )
+                keep = ~out
+                x, y, star_keys, bjd, table_rows = (
+                    x[keep], y[keep], star_keys[keep], bjd[keep], table_rows[keep]
+                )
+                if err is not None:
+                    err = err[keep]
+                if files is not None:
+                    files = files[keep]
             if bin_minutes and bin_minutes > 0:
                 # Every image stays on the plot, faded, behind the bins.
                 scatter = Scatter(
@@ -1539,7 +1691,7 @@ class LightCurveViewer(ipw.HBox):
                 # A bin is of several images, so it has no one file.
                 files = table_rows = None
             x, y, err, star_keys = bin_points(
-                bjd_all[rows][good], x, y, err, star_keys, bin_minutes
+                bjd, x, y, err, star_keys, bin_minutes, night_starts
             )
             if night_marker:
                 groups = [
@@ -1572,7 +1724,7 @@ class LightCurveViewer(ipw.HBox):
                 )
             if show_errors:
                 marks.append(self._error_bars(x, y, err, color))
-        self._install_marks(faded + marks)
+        self._install_marks(faded + marks + excluded)
         self.fit_axes()
 
     def _add_series(self, scatter, label, shift, errors, files=None, rows=None):

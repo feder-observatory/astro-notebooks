@@ -887,6 +887,7 @@ def test_cursor_readout_mouse_interaction(table, source_list):
     assert list(viewer.readouts.children) == [
         viewer.cursor_readout,
         viewer.point_readout,
+        viewer.exclude_buttons,
         viewer.view_buttons,
     ]
     assert list(viewer.plot.children[1].children) == [viewer.readouts, viewer.cutout]
@@ -1890,3 +1891,219 @@ def test_picture_keeps_its_place_and_size(photometry_folder):
     assert row.layout.flex_flow == "row wrap"
     assert viewer.readouts.layout.flex == "1 1 310px"
     assert viewer.readouts.layout.justify_content == "space-between"
+
+
+def lines(viewer):
+    """The error bar marks on the plot."""
+    return [m for m in viewer.figure.marks if type(m).__name__ == "Lines"]
+
+
+def crosses(viewer):
+    """The marks of excluded points on the plot."""
+    return [m for m in viewer.figure.marks if type(m).__name__ == "Scatter" and m.marker == "cross"]
+
+
+def one_star_viewer(errors=None):
+    """
+    A viewer of star 3 in V, six images 0.01 day (14.4 minutes) apart, as
+    instrumental magnitudes against hours since the first image, so that
+    a 30 minute bin holds images 0-2 and the next one images 3-5. The
+    errors of the six images can be given.
+    """
+    table = make_table()
+    rows = np.flatnonzero((table["star_id"] == 3) & (table["passband"] == "V"))
+    if errors is not None:
+        table["mag_error"][rows] = errors
+    viewer = LightCurveViewer(table)
+    viewer.passband.value = "V"
+    viewer.stars.value = (3,)
+    viewer.x_axis.value = "Hours since first image"
+    return viewer, table, rows
+
+
+def test_excluding_a_point_leaves_it_out_of_the_bin():
+    """
+    Known answer: after the second image is excluded, the first bin is the
+    mean of images 0 and 2 alone, and its error is their errors added in
+    quadrature and divided by two. The second bin does not change.
+    """
+    viewer, table, rows = one_star_viewer(errors=[0.01, 5.0, 0.02, 0.01, 0.01, 0.01])
+    viewer.bin_minutes.value = 30
+    faded, binned = [m for m in scatters(viewer)]
+    before = binned.y.copy()
+    click(viewer, faded.x[1], faded.y[1])
+    assert not viewer.exclude_point.disabled
+    viewer.exclude_point.click()
+    assert viewer.excluded_rows == {int(rows[1])}
+    binned = scatters(viewer)[1]
+    mags = np.asarray(table["mag_inst"][rows])
+    assert binned.y[0] == pytest.approx((mags[0] + mags[2]) / 2)
+    assert binned.y[1] == pytest.approx(before[1])
+    bars = lines(viewer)[-1]
+    assert bars.y[0][1] - bars.y[0][0] == pytest.approx(2 * np.hypot(0.01, 0.02) / 2)
+
+
+def test_excluded_point_is_a_grey_cross_with_no_error_bar_and_says_so():
+    """
+    An excluded point is drawn as a grey cross, at its own place, and no
+    error bar is drawn for it, binned or not; its huge error no longer
+    stretches the y axis. Clicking it says it is excluded and offers to
+    put it back.
+    """
+    viewer, table, rows = one_star_viewer(errors=[0.01, 5.0, 0.01, 0.01, 0.01, 0.01])
+    mark = scatters(viewer)[0]
+    x, y = mark.x[1], mark.y[1]
+    assert viewer.y_scale.max - viewer.y_scale.min > 10
+    click(viewer, x, y)
+    viewer.exclude_point.click()
+    (cross,) = crosses(viewer)
+    assert cross.colors == ["gray"]
+    assert (list(cross.x), list(cross.y)) == ([x], [y])
+    assert len(scatters(viewer)[0].x) == 5
+    assert all(len(bars.x) == 5 for bars in lines(viewer))
+    assert viewer.y_scale.max - viewer.y_scale.min < 1
+    assert viewer.y_scale.min < y < viewer.y_scale.max
+    click(viewer, x, y)
+    assert point_text(viewer).endswith("; excluded from the averages")
+    assert point_text(viewer).startswith("  3, excluded: ")
+    assert viewer.exclude_point.description == "Include point"
+    viewer.bin_minutes.value = 30
+    (cross,) = crosses(viewer)
+    assert (list(cross.x), list(cross.y)) == ([x], [y])
+    faded_bars = lines(viewer)[0]
+    assert len(faded_bars.x) == 5
+
+
+def test_exclude_then_include_restores_the_numbers():
+    """
+    Excluding a point and then including it again, with the same button,
+    gives back exactly the binned values and errors from before, and the
+    point stays selected throughout, with the button saying what it will do.
+    """
+    viewer, table, rows = one_star_viewer()
+    viewer.bin_minutes.value = 30
+    before = [m.y.copy() for m in viewer.figure.marks]
+    faded = scatters(viewer)[0]
+    click(viewer, faded.x[4], faded.y[4])
+    viewer.exclude_point.click()
+    assert viewer.exclude_point.description == "Include point"
+    assert crosses(viewer)[0].selected == [0]
+    assert viewer.point_readout.layout.visibility == "visible"
+    viewer.exclude_point.click()
+    assert viewer.excluded_rows == set()
+    assert viewer.exclude_point.description == "Exclude point"
+    assert scatters(viewer)[0].selected == [4]
+    after = [m.y for m in viewer.figure.marks]
+    assert len(after) == len(before)
+    for a, b in zip(after, before):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_exclusions_survive_quantity_and_bin_changes():
+    """
+    An exclusion is of a row of the table, so it is still there after the
+    quantity and the bin width are changed: the point is still a cross, and
+    still left out of the bin it falls in.
+    """
+    viewer, table, rows = one_star_viewer()
+    mark = scatters(viewer)[0]
+    click(viewer, mark.x[0], mark.y[0])
+    viewer.exclude_point.click()
+    viewer.quantity.value = "Relative flux"
+    viewer.bin_minutes.value = 60
+    (cross,) = crosses(viewer)
+    assert len(cross.x) == 1
+    binned = scatters(viewer)[1]
+    flux, _ = quantity_values(table[table["passband"] == "V"], "Relative flux")
+    in_v = np.flatnonzero(table["passband"] == "V")
+    star = flux[np.isin(in_v, rows)]
+    # A 60 minute bin holds images 0-4; image 0 is left out.
+    assert binned.y[0] == pytest.approx(star[1:5].mean())
+    assert viewer.excluded_rows == {int(rows[0])}
+
+
+def test_include_all_puts_every_point_back():
+    """
+    "Include all points" empties the exclusions and redraws without
+    crosses; it is disabled when nothing is excluded.
+    """
+    viewer, table, rows = one_star_viewer()
+    assert viewer.include_all.disabled
+    for k in (0, 3):
+        mark = scatters(viewer)[0]
+        click(viewer, mark.x[k], mark.y[k])
+        viewer.exclude_point.click()
+    assert len(crosses(viewer)[0].x) == 2
+    assert not viewer.include_all.disabled
+    viewer.include_all.click()
+    assert viewer.excluded_rows == set()
+    assert crosses(viewer) == []
+    assert viewer.include_all.disabled
+    assert len(scatters(viewer)[0].x) == 6
+
+
+def test_exclude_button_disabled_without_a_single_image_point():
+    """
+    The exclude button starts disabled, is enabled by a click on a single
+    image, and disabled again by a click on a binned point, which is several
+    images, or by a redraw, which clears the selection.
+    """
+    viewer, table, rows = one_star_viewer()
+    assert viewer.exclude_point.disabled
+    viewer.bin_minutes.value = 30
+    faded, binned = scatters(viewer)
+    click(viewer, faded.x[0], faded.y[0])
+    assert not viewer.exclude_point.disabled
+    click(viewer, binned.x[1], binned.y[1])
+    assert viewer.exclude_point.disabled
+    click(viewer, faded.x[0], faded.y[0])
+    viewer.bin_minutes.value = 20
+    assert viewer.exclude_point.disabled
+
+
+def test_excluding_every_point_of_a_star():
+    """
+    Excluding all six images of a star, binned, leaves six crosses and no
+    bins, and nothing fails.
+    """
+    viewer, table, rows = one_star_viewer()
+    viewer.bin_minutes.value = 30
+    viewer.excluded_rows = {int(r) for r in rows}
+    viewer.bin_minutes.value = 60
+    assert len(crosses(viewer)[0].x) == 6
+    assert len(scatters(viewer)[1].x) == 0
+
+
+def test_bin_points_can_be_told_where_the_bins_start():
+    """
+    Known answer: points at 0, 9, 21 and 31 minutes, binned 20 minutes
+    wide from their first point, make bins of (0, 9) and (21, 31); told to
+    start 15 minutes earlier, they make bins of (0), (9, 21) and (31). No
+    point is on the edge of a bin.
+    """
+    day = 1 / (24 * 60)
+    bjd = 100 + np.array([0, 9, 21, 31]) * day
+    y = np.array([1.0, 2.0, 3.0, 4.0])
+    keys = np.zeros(4, dtype=int)
+    _, by, _, _ = bin_points(bjd, bjd, y, None, keys, 20)
+    np.testing.assert_allclose(by, [1.5, 3.5])
+    _, by, _, _ = bin_points(bjd, bjd, y, None, keys, 20, night_starts={0: 100 - 15 * day})
+    np.testing.assert_allclose(by, [1.0, 2.5, 4.0])
+
+
+def test_excluding_the_first_image_does_not_move_the_bins():
+    """
+    The bins start at the first image of the night even when that image is
+    excluded, so the other bins keep the images they had: with 30 minute
+    bins, images 3-5 are still the second bin after image 0 is left out.
+    """
+    viewer, table, rows = one_star_viewer()
+    viewer.bin_minutes.value = 30
+    before = scatters(viewer)[1].y.copy()
+    faded = scatters(viewer)[0]
+    click(viewer, faded.x[0], faded.y[0])
+    viewer.exclude_point.click()
+    after = scatters(viewer)[1].y
+    mags = np.asarray(table["mag_inst"][rows])
+    assert after[0] == pytest.approx(mags[1:3].mean())
+    assert after[1] == before[1]
