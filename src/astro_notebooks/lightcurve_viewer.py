@@ -52,6 +52,14 @@ UTC_NOTE = "light-time corrected"
 # are given.
 MAX_TICKS = 6
 
+# The fewest decimal places the BJD ticks are written with, however far
+# apart they are: 0.0001 of a day is about 9 seconds.
+BJD_MIN_DECIMALS = 4
+
+# The most ticks the BJD axis is given. Fewer than `MAX_TICKS` because its
+# labels are long, and have to fit side by side when the plot is narrow.
+BJD_MAX_TICKS = 4
+
 SECONDS_PER_DAY = 86400
 
 # Spacings, in seconds, that the ticks of the UTC axis can have. Those of less
@@ -1137,19 +1145,19 @@ class LightCurveViewer(ipw.HBox):
         Choose the ticks of the BJD axis and of the UTC axis above the plot.
 
         They are for the range the x axis has now. The BJD axis gets ticks at
-        round numbers, written out in full: left to itself, bqplot spaces
-        ticks evenly between the ends of the axis and writes a number this
-        long with an exponent. The UTC axis gets ticks at round UTC times; it
-        is not drawn unless the x axis is BJD, or if there is nothing to put
-        a tick on.
+        round numbers, written out in full with at least `BJD_MIN_DECIMALS`
+        decimal places: left to itself, bqplot spaces ticks evenly between
+        the ends of the axis and writes a number this long with an exponent.
+        The UTC axis gets ticks at round UTC times; it is not drawn unless
+        the x axis is BJD, or if there is nothing to put a tick on.
         """
         low, high = self.x_scale.min, self.x_scale.max
         is_bjd = self.x_axis.value == "BJD" and None not in (low, high) and low < high
         bjd_ticks, bjd_format = None, None
         ticks, labels, title = np.array([]), [], ""
         if is_bjd:
-            bjd_ticks, decimals = round_ticks(low, high)
-            bjd_format = f".{decimals}f"
+            bjd_ticks, decimals = round_ticks(low, high, BJD_MAX_TICKS)
+            bjd_format = f".{max(decimals, BJD_MIN_DECIMALS)}f"
             ticks, labels, title = utc_ticks(low + BJD_OFFSET, high + BJD_OFFSET)
             ticks = ticks - BJD_OFFSET
         with self._bottom_axis.hold_sync():

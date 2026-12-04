@@ -1162,27 +1162,28 @@ def test_tick_label_key_is_what_javascript_writes(value, key):
 
 def test_bjd_axis_has_round_ticks_written_in_full(table, source_list):
     """With BJD on the x axis the ticks are at round numbers and are written
-    as plain decimals, not with an exponent. The other x axes are left to
+    as plain decimals, not with an exponent, with four decimal places or as
+    many more as it takes to tell them apart. The other x axes are left to
     bqplot, as before, and have no UTC axis or room for one above them."""
     viewer = LightCurveViewer(table, source_list)
     viewer.passband.value = "V"
     viewer.stars.value = (2,)
     bottom = viewer.figure.axes[0]
     # The points run from 2910.00 to 2910.05, and the axis a little past.
-    np.testing.assert_allclose(
-        bottom.tick_values,
-        [2910.00, 2910.01, 2910.02, 2910.03, 2910.04, 2910.05],
-        rtol=1e-14,
-    )
-    assert bottom.tick_format == ".2f"
+    np.testing.assert_allclose(bottom.tick_values, [2910.00, 2910.02, 2910.04], rtol=1e-14)
+    assert bottom.tick_format == ".4f"
 
     # Zoomed out, as by the mouse, the ticks and their format follow.
     viewer.x_scale.min = 2900.5
     viewer.x_scale.max = 2925.5
-    np.testing.assert_allclose(
-        bottom.tick_values, [2905, 2910, 2915, 2920, 2925], rtol=1e-14
-    )
-    assert bottom.tick_format == ".0f"
+    np.testing.assert_allclose(bottom.tick_values, [2910, 2920], rtol=1e-14)
+    assert bottom.tick_format == ".4f"
+
+    # Zoomed in to ticks 0.00005 of a day apart, there are five places.
+    viewer.x_scale.min = 2910.00001
+    viewer.x_scale.max = 2910.00011
+    np.testing.assert_allclose(bottom.tick_values, [2910.00005, 2910.00010], rtol=1e-14)
+    assert bottom.tick_format == ".5f"
 
     assert viewer.utc_axis.visible is True
     assert viewer.figure.fig_margin == dict(PLOT_MARGIN, top=PLOT_MARGIN_TOP_WITH_UTC)
@@ -1194,7 +1195,7 @@ def test_bjd_axis_has_round_ticks_written_in_full(table, source_list):
         assert viewer.utc_axis.visible is False
         assert viewer.figure.fig_margin == PLOT_MARGIN
     viewer.x_axis.value = "BJD"
-    assert bottom.tick_format == ".2f"
+    assert bottom.tick_format == ".4f"
     assert viewer.utc_axis.visible is True
     assert viewer.figure.fig_margin == dict(PLOT_MARGIN, top=PLOT_MARGIN_TOP_WITH_UTC)
 
