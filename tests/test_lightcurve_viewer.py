@@ -1022,7 +1022,7 @@ def test_click_nearest_point_in_pixels(table, source_list):
     viewer.x_scale.min, viewer.x_scale.max = 1.0, 2.0
     viewer.y_scale.min, viewer.y_scale.max = 0.0, 0.01
     mark.x, mark.y = np.array([1.5, 1.505]), np.array([0.005, 0.0052])
-    viewer._series = [(mark, "", mark.y, None)]
+    viewer._series = [(mark, "", mark.y, None, None)]
     # On 500 x 300 pixels: point 0 is 1 pixel right and 6 pixels down;
     # point 1 is 1.5 pixels left and 0 pixels down. Point 0 is nearer
     # in axis units, point 1 on the screen.
@@ -1050,6 +1050,34 @@ def test_click_names_the_series_and_leaves_out_the_offset(table, source_list):
     faded = viewer.figure.marks[0]
     click(viewer, faded.x[0], faded.y[0])
     assert point_text(viewer).startswith("  2 APASS comparison, single image: ")
+
+
+def test_click_gives_the_file_of_a_single_image_but_not_of_a_bin(table, source_list):
+    """
+    When the table has a file column, a click on a point that is one image
+    ends with the name of that image's file (here the fourth image of star 2
+    in R, counting past the six of star 2 in V), written so that an & in the
+    name shows as an &. A click on a binned point names no file, since the
+    bin is an average of several images; the single images behind the bins
+    still do. The fixture table has no file column, and other tests show
+    that no file is named then.
+    """
+    table["file"] = [f"m&m-{row:03d}.fit" for row in range(len(table))]
+    in_r = np.flatnonzero((table["star_id"] == 2) & (table["passband"] == "R"))
+    viewer = LightCurveViewer(table, source_list)
+    viewer.passband.value = "R"
+    viewer.stars.value = (2,)
+    mark = viewer.figure.marks[0]
+    click(viewer, mark.x[3], mark.y[3])
+    assert point_text(viewer).endswith(f"; file m&amp;m-{in_r[3]:03d}.fit")
+    assert f"; file m&amp;m-{in_r[3]:03d}.fit" in viewer.point_readout.value
+
+    viewer.bin_minutes.value = 30
+    faded, binned = [m for m in viewer.figure.marks if type(m).__name__ == "Scatter"]
+    click(viewer, binned.x[0], binned.y[0])
+    assert "file" not in point_text(viewer)
+    click(viewer, faded.x[5], faded.y[5])
+    assert point_text(viewer).endswith(f"; file m&amp;m-{in_r[5]:03d}.fit")
 
 
 def test_click_point_without_error_and_cleared_on_redraw(source_list):
