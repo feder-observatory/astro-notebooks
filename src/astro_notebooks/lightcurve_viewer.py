@@ -4,6 +4,7 @@ import warnings
 import ipywidgets as ipw
 import numpy as np
 import astropy.units as u
+import lightkurve as lk
 from astropy.table import Table
 from astropy.time import Time
 from bqplot import Axis, Figure, LinearScale, Lines, PanZoom, Scatter
@@ -479,10 +480,10 @@ def bin_points(bjd, x, y, err, keys, bin_minutes):
     x, y, err, keys : numpy.ndarray
         One entry per bin that has a point in it, in order of time. ``x``
         and ``y`` are the means of the points in the bin. ``err`` (None if
-        ``err`` was None) is the error of that mean, the errors of the points
-        added in quadrature and divided by their number; it is NaN if any
-        point in the bin has no error. Bins start at the first image of each
-        night of the star.
+        ``err`` was None) is the error of that mean, as lightkurve computes
+        it: the errors of the points added in quadrature and divided by their
+        number (a point with no error counts as zero). Bins start at the first
+        image of each night of the star.
     """
     if not bin_minutes or bin_minutes <= 0:
         return x, y, err, keys
@@ -492,28 +493,37 @@ def bin_points(bjd, x, y, err, keys, bin_minutes):
         err = err[good]
     if bjd.size == 0:
         return x, y, err, keys
-    width = bin_minutes / (24 * 60)
-    index = np.empty(bjd.size, dtype=np.int64)
-    night_start = {}
+    # lightkurve does the binning (with astropy's aggregate_downsample), one
+    # night at a time so that no bin spans two nights. The x values ride
+    # along as a column of their own, so they are averaged like the y values
+    # whatever the x axis is.
+    out_x, out_y, out_err, out_keys = [], [], [], []
     for key in np.unique(keys):
         in_night = keys == key
-        night_start[key] = bjd[in_night].min()
-        index[in_night] = np.floor(
-            (bjd[in_night] - night_start[key]) / width
-        ).astype(np.int64)
-    # Bins in time order: nights by their first image, then bin number.
-    bins = sorted({(night_start[k], k, i) for k, i in zip(keys, index)})
-    out_x = np.empty(len(bins))
-    out_y = np.empty(len(bins))
-    out_err = np.empty(len(bins)) if err is not None else None
-    out_keys = np.empty(len(bins), dtype=keys.dtype)
-    for n, (_, key, i) in enumerate(bins):
-        members = (keys == key) & (index == i)
-        out_x[n] = x[members].mean()
-        out_y[n] = y[members].mean()
-        out_keys[n] = key
-        if err is not None:
-            out_err[n] = np.sqrt(np.sum(err[members] ** 2)) / members.sum()
+        order = np.argsort(bjd[in_night], kind="stable")
+        night_err = err[in_night][order] if err is not None else None
+        curve = lk.LightCurve(
+            time=Time(bjd[in_night][order], format="jd", scale="tdb"),
+            flux=y[in_night][order],
+            flux_err=night_err,
+        )
+        curve["x"] = x[in_night][order]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            binned = curve.bin(time_bin_size=bin_minutes * u.min)
+        x_binned = _as_float_array(binned["x"])
+        # Bins with no image in them come back masked or NaN; drop them.
+        filled = np.isfinite(x_binned)
+        out_x.append(x_binned[filled])
+        out_y.append(_as_float_array(binned.flux)[filled])
+        out_err.append(_as_float_array(binned.flux_err)[filled])
+        out_keys.append(np.full(filled.sum(), key, dtype=keys.dtype))
+    # Nights in time order, each starting with its first image.
+    nights = np.argsort([bjd[keys == k].min() for k in np.unique(keys)], kind="stable")
+    out_x = np.concatenate([out_x[n] for n in nights])
+    out_y = np.concatenate([out_y[n] for n in nights])
+    out_err = np.concatenate([out_err[n] for n in nights]) if err is not None else None
+    out_keys = np.concatenate([out_keys[n] for n in nights])
     return out_x, out_y, out_err, out_keys
 
 

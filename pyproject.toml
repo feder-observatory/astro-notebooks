@@ -38,6 +38,8 @@ dependencies = [
   "reducer>=0.9.3",
   "ipyevents",
   "ipyfilechooser",
+  # Bins the light curves in the light-curve viewer.
+  "lightkurve",
   "bqplot",
 ]
 
