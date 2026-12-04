@@ -1,3 +1,5 @@
+import warnings
+
 import astropy.units as u
 import numpy as np
 import pytest
@@ -6,7 +8,10 @@ from astropy.table import MaskedColumn, QTable, Table
 
 from astro_notebooks.lightcurve_viewer import (
     ALL_NIGHTS,
+    BJD_OFFSET,
     MARKERS,
+    PLOT_MARGIN,
+    PLOT_MARGIN_TOP_WITH_UTC,
     LightCurveViewer,
     available_quantities,
     bin_points,
@@ -17,9 +22,21 @@ from astro_notebooks.lightcurve_viewer import (
     observatory_longitude,
     png_file_name,
     quantity_values,
+    round_ticks,
     star_options,
+    utc_ticks,
     x_axis_values,
+    _tick_label_key,
 )
+
+# TDB is ahead of UTC by this many days at the dates in these tests:
+# 32.184 s between TDB and TAI, and 37 leap seconds between TAI and UTC.
+TDB_MINUS_UTC = 69.184 / 86400
+
+# How closely, in days, a tick has to match a time worked out with
+# TDB_MINUS_UTC. TDB also wanders from that by up to 1.7 ms over a year, so
+# this is 4 ms: far finer than anything that can be read off the axis.
+TICK_TOLERANCE = 5e-8
 
 COLUMNS = [
     "star_id",
@@ -186,8 +203,9 @@ def test_quantities_left_out_when_columns_missing():
 
 def test_x_axis_choices(table):
     values, label = x_axis_values(table, "BJD")
-    np.testing.assert_allclose(values, table["bjd"])
-    assert label == "BJD"
+    # 2457000 is what TESS subtracts.
+    np.testing.assert_allclose(values, np.asarray(table["bjd"]) - 2457000, rtol=1e-12)
+    assert label == "BJD \u2212 2457000"
 
     hours, label = x_axis_values(table, "Hours since first image")
     assert hours.min() == 0
@@ -386,7 +404,7 @@ def test_masked_time_and_column_give_nan():
         }
     )
     x, _ = x_axis_values(t, "BJD")
-    np.testing.assert_allclose(x, [2459910.0, np.nan, 2459910.2])
+    np.testing.assert_allclose(x, [2910.0, np.nan, 2910.2])
     values, errors = quantity_values(t, "Relative flux")
     # no star_id, so the whole table is one star with median 2
     np.testing.assert_allclose(values, [0.5, np.nan, 1.5])
@@ -511,7 +529,7 @@ def test_x_range_follows_axis_choice(table, source_list):
     bjd = np.asarray(table["bjd"][rows], dtype=float)
     first = np.nanmin(np.asarray(table["bjd"], dtype=float))
     expected = {
-        "BJD": bjd,
+        "BJD": bjd - BJD_OFFSET,
         "Hours since first image": (bjd - first) * 24,
         "Airmass": np.asarray(table["airmass"][rows], dtype=float),
     }
@@ -684,10 +702,10 @@ def test_night_dropdown_picks_a_night(with_night_column):
     assert len(scatters(viewer)) == 1
     scatter = viewer.figure.marks[0]
     assert len(scatter.x) == N_POINTS
-    assert scatter.x.min() == pytest.approx(2460004.4)
+    assert scatter.x.min() == pytest.approx(3004.4)
     # the x axis follows the night
-    assert viewer.x_scale.min == pytest.approx(2460004.4 - 0.05 * 0.05)
-    assert viewer.x_scale.max == pytest.approx(2460004.45 + 0.05 * 0.05)
+    assert viewer.x_scale.min == pytest.approx(3004.4 - 0.05 * 0.05)
+    assert viewer.x_scale.max == pytest.approx(3004.45 + 0.05 * 0.05)
 
     # hours count from the first image of the night that is shown
     viewer.x_axis.value = "Hours since first image"
@@ -919,3 +937,337 @@ def test_viewer_binning_keeps_night_markers():
 def test_bin_control_hidden_without_times(source_list):
     viewer = LightCurveViewer(make_table(drop=["bjd"]), source_list)
     assert viewer.bin_minutes not in viewer.controls.children
+
+
+@pytest.mark.parametrize(
+    "low, high, expected, decimals",
+    [
+        # One night of BJD - 2457000.
+        (4375.588, 4375.818, [4375.60, 4375.65, 4375.70, 4375.75, 4375.80], 2),
+        # Steps of 1, 2 and 5, and of ten times the largest of those.
+        (0.5, 5.5, [1, 2, 3, 4, 5], 0),
+        (4375.1, 4384.9, [4376, 4378, 4380, 4382, 4384], 0),
+        (4370.0, 4399.0, [4370, 4375, 4380, 4385, 4390, 4395], 0),
+        (99.0, 595.0, [100, 200, 300, 400, 500], 0),
+        # Steps smaller than one need decimal places.
+        (4375.6001, 4375.6049, [4375.601, 4375.602, 4375.603, 4375.604], 3),
+        # A range that crosses zero.
+        (-0.31, 0.31, [-0.2, 0.0, 0.2], 1),
+        # Six tenths from end to end: seven ticks a tenth apart is one too many.
+        (2910.0, 2910.6, [2910.0, 2910.2, 2910.4, 2910.6], 1),
+    ],
+)
+def test_round_ticks_steps_and_decimals(low, high, expected, decimals):
+    """The ticks are multiples of 1, 2 or 5 times a power of ten inside the
+    range, with the number of decimal places that step needs."""
+    ticks, got_decimals = round_ticks(low, high)
+    np.testing.assert_allclose(ticks, expected, rtol=1e-14, atol=1e-14)
+    assert got_decimals == decimals
+
+
+@pytest.mark.parametrize("span", 10.0 ** np.arange(-5, 4, 0.2))
+def test_round_ticks_never_more_than_the_limit(span):
+    """Whatever the length of the range, there are at least two ticks and no
+    more than the limit, all inside the range, and writing them with the
+    decimal places given tells them apart and loses nothing."""
+    low = 4375.6137
+    high = low + span
+    for max_ticks in (6, 9):
+        ticks, decimals = round_ticks(low, high, max_ticks=max_ticks)
+        assert 2 <= len(ticks) <= max_ticks
+        assert np.all((ticks >= low) & (ticks <= high))
+        written = [f"{t:.{decimals}f}" for t in ticks]
+        assert len(set(written)) == len(ticks)
+        np.testing.assert_allclose([float(w) for w in written], ticks, rtol=1e-13)
+
+
+@pytest.mark.parametrize("low, high", [(np.nan, 1.0), (0.0, np.inf), (2.0, 1.0), (1.0, 1.0)])
+def test_round_ticks_none_for_a_bad_range(low, high):
+    """A range that is not finite, or is empty or backwards, gives no ticks
+    rather than an error."""
+    ticks, decimals = round_ticks(low, high)
+    assert len(ticks) == 0
+    assert decimals == 0
+
+
+def test_utc_ticks_at_round_times_of_day():
+    """Over part of a night the ticks are at round UTC times, labelled by
+    the time of day, and each is at the BJD (in TDB) of that UTC time."""
+    # 2459910.0 is 2022-11-26 12:00:00 TDB.
+    bjd, labels, title = utc_ticks(2459910.0, 2459910.05)
+    assert labels == ["12:00", "12:15", "12:30", "12:45", "13:00"]
+    minutes_after_noon = np.array([0, 15, 30, 45, 60])
+    expected = 2459910.0 + minutes_after_noon / (24 * 60) + TDB_MINUS_UTC
+    np.testing.assert_allclose(bjd, expected, rtol=0, atol=TICK_TOLERANCE)
+    assert title == "UTC (light-time corrected) on 2022-11-26"
+
+
+def test_utc_ticks_agree_with_astropy():
+    """Read back as times, the ticks are the UTC times their labels say."""
+    bjd, labels, _ = utc_ticks(2460000.9, 2460001.2)
+    utc = Time(bjd, format="jd", scale="tdb").utc
+    # To the nearest second, then drop the seconds: "2023-02-25 10:00".
+    utc.precision = 0
+    assert [t[11:16] for t in utc.iso] == labels
+    assert {t[17:] for t in utc.iso} == {"00"}
+    assert labels == ["10:00", "12:00", "14:00", "16:00"]
+
+
+def test_utc_ticks_days_apart_are_labelled_by_date():
+    """Over several nights the ticks are at 0h UTC and labelled by the month
+    and day, with the year in the label of the axis."""
+    bjd, labels, title = utc_ticks(2460000.5, 2460004.4)
+    assert labels == ["Feb 25", "Feb 26", "Feb 27", "Feb 28"]
+    # JD 2460000.5 is 0h on 2023-02-25.
+    expected = 2460000.5 + np.arange(4) + TDB_MINUS_UTC
+    np.testing.assert_allclose(bjd, expected, rtol=0, atol=TICK_TOLERANCE)
+    assert title == "UTC date (light-time corrected), 2023"
+
+
+def test_utc_ticks_over_a_new_year_are_dates_in_full():
+    """When the ticks are days apart and not all in one year, each is
+    labelled with its whole date, year included."""
+    # 2022-12-29 12h TDB to 2023-01-03 12h TDB.
+    _, labels, title = utc_ticks(2459943.0, 2459948.0)
+    assert labels == [
+        "2022-12-30", "2022-12-31", "2023-01-01", "2023-01-02", "2023-01-03",
+    ]
+    assert title == "UTC date (light-time corrected)"
+
+
+def test_utc_ticks_under_a_minute_apart_show_seconds():
+    """Zoomed in far enough for ticks a few seconds apart, the labels have
+    the seconds in them."""
+    _, labels, title = utc_ticks(2460000.4, 2460000.4005)
+    assert labels == ["21:35:00", "21:35:10", "21:35:20", "21:35:30"]
+    assert title == "UTC (light-time corrected) on 2023-02-24"
+
+
+def test_utc_ticks_across_midnight_show_the_new_date():
+    """When the range runs past midnight UTC, the tick at midnight is
+    labelled with the date that starts there and the label of the axis
+    gives the date the range starts on."""
+    # About 21:36 UTC on 2023-02-24 to 02:24 UTC on 2023-02-25.
+    _, labels, title = utc_ticks(2460000.4, 2460000.6)
+    assert labels == ["22:00", "23:00", "Feb 25", "01:00", "02:00"]
+    assert title == "UTC (light-time corrected) from 2023-02-24"
+
+
+def test_utc_ticks_half_days_apart_alternate_date_and_noon():
+    """Ticks 12 hours apart over a few days read date, 12:00, date, 12:00,
+    so each noon can be told from the others by the dates either side."""
+    # 2023-02-25 03:00 TDB to 2023-02-27 15:00 TDB.
+    _, labels, title = utc_ticks(2460000.625, 2460003.125)
+    assert labels == ["12:00", "Feb 26", "12:00", "Feb 27", "12:00"]
+    assert title == "UTC (light-time corrected) from 2023-02-25"
+
+
+@pytest.mark.parametrize(
+    "low, high",
+    [
+        (np.nan, 2460000.0),
+        (2460000.0, np.inf),
+        (2460000.2, 2460000.1),
+        (2460000.1, 2460000.1),
+        # A tenth of a second, with no whole second of UTC in it.
+        (2460000.4 + 0.2 / 86400, 2460000.4 + 0.3 / 86400),
+        # From the year 5050 BC, which astropy has no calendar for.
+        (-123000.0, 2460000.0),
+    ],
+)
+def test_utc_ticks_none_for_a_range_with_no_ticks(low, high):
+    """A range that is not finite, is empty or backwards, is too short to
+    hold a tick, or reaches a date too far off to name gives no ticks rather
+    than an error."""
+    bjd, labels, title = utc_ticks(low, high)
+    assert len(bjd) == 0
+    assert labels == []
+    assert title == ""
+
+
+@pytest.mark.parametrize("span_days", 10.0 ** np.arange(-4, 5, 0.25))
+def test_utc_ticks_never_more_than_the_limit(span_days):
+    """From seconds to decades, a range gets at least two ticks, no more
+    than the limit, all inside the range, in order and evenly spaced."""
+    low = 2460000.123
+    high = low + span_days
+    for max_ticks in (6, 8):
+        bjd, labels, _ = utc_ticks(low, high, max_ticks=max_ticks)
+        assert 2 <= len(bjd) <= max_ticks
+        assert len(labels) == len(bjd)
+        assert np.all((bjd >= low) & (bjd <= high))
+        spacing = np.diff(bjd)
+        assert np.all(spacing > 0)
+        # Even in UTC; in BJD that is even to within a leap second (about
+        # 1.2e-5 of a day), should one ever fall between two ticks.
+        np.testing.assert_allclose(spacing, spacing[0], rtol=0, atol=2e-5)
+
+
+@pytest.mark.parametrize(
+    "low, high",
+    [
+        # Decades from now, where the leap seconds are not known.
+        (2500000.0, 2500000.3),
+        # Before the year 1000, where the year has fewer than four digits.
+        (2.0e6, 2.1e6),
+    ],
+)
+def test_utc_ticks_far_from_now_without_warnings(low, high):
+    """A date far in the future or the past still gets ticks, with whole
+    dates for labels where there are any, and no warning gets out."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _, labels, _ = utc_ticks(low, high)
+    assert len(labels) >= 2
+    if low == 2.0e6:
+        assert labels[0] == "0763-09-19"
+
+
+def test_utc_ticks_on_a_day_with_a_leap_second():
+    """On a day that ends in a leap second the ticks are still at the times
+    their labels say, to the second."""
+    low = Time("2016-12-31 23:59:20", scale="utc").tdb.jd
+    high = Time("2017-01-01 00:00:10", scale="utc").tdb.jd
+    bjd, labels, _ = utc_ticks(low - 1e-7, high + 1e-7)
+    assert labels == ["23:59:20", "23:59:30", "23:59:40", "23:59:50", "Jan 1", "00:00:10"]
+    utc = Time(bjd, format="jd", scale="tdb").utc
+    utc.precision = 0
+    assert [t[11:] for t in utc.iso] == [
+        "23:59:20", "23:59:30", "23:59:40", "23:59:50", "00:00:00", "00:00:10",
+    ]
+
+
+@pytest.mark.parametrize(
+    "value, key",
+    [
+        # Each key is what String(value) gives in JavaScript (checked in node).
+        (2910.0, "2910"),
+        (2910.25, "2910.25"),
+        (-3.0, "-3"),
+        (-0.0, "0"),
+        (0.1 + 0.2, "0.30000000000000004"),
+        (4375.600800740741, "4375.600800740741"),
+        # Python writes these with an exponent; JavaScript does not.
+        (0.00001, "0.00001"),
+        (-0.00025, "-0.00025"),
+        (1e20, "100000000000000000000"),
+    ],
+)
+def test_tick_label_key_is_what_javascript_writes(value, key):
+    """The key of a tick label is the number as JavaScript writes it, for
+    any number a tick can be: no ".0" on a whole number, no exponent, and
+    otherwise the shortest text that reads back the same."""
+    assert _tick_label_key(value) == key
+
+
+def test_bjd_axis_has_round_ticks_written_in_full(table, source_list):
+    """With BJD on the x axis the ticks are at round numbers and are written
+    as plain decimals, not with an exponent. The other x axes are left to
+    bqplot, as before, and have no UTC axis or room for one above them."""
+    viewer = LightCurveViewer(table, source_list)
+    viewer.passband.value = "V"
+    viewer.stars.value = (2,)
+    bottom = viewer.figure.axes[0]
+    # The points run from 2910.00 to 2910.05, and the axis a little past.
+    np.testing.assert_allclose(
+        bottom.tick_values,
+        [2910.00, 2910.01, 2910.02, 2910.03, 2910.04, 2910.05],
+        rtol=1e-14,
+    )
+    assert bottom.tick_format == ".2f"
+
+    # Zoomed out, as by the mouse, the ticks and their format follow.
+    viewer.x_scale.min = 2900.5
+    viewer.x_scale.max = 2925.5
+    np.testing.assert_allclose(
+        bottom.tick_values, [2905, 2910, 2915, 2920, 2925], rtol=1e-14
+    )
+    assert bottom.tick_format == ".0f"
+
+    assert viewer.utc_axis.visible is True
+    assert viewer.figure.fig_margin == dict(PLOT_MARGIN, top=PLOT_MARGIN_TOP_WITH_UTC)
+    for choice in ("Hours since first image", "Airmass"):
+        viewer.x_axis.value = choice
+        assert bottom.tick_values is None
+        assert bottom.tick_format is None
+        assert bottom.num_ticks == 6
+        assert viewer.utc_axis.visible is False
+        assert viewer.figure.fig_margin == PLOT_MARGIN
+    viewer.x_axis.value = "BJD"
+    assert bottom.tick_format == ".2f"
+    assert viewer.utc_axis.visible is True
+    assert viewer.figure.fig_margin == dict(PLOT_MARGIN, top=PLOT_MARGIN_TOP_WITH_UTC)
+
+
+def test_utc_axis_labels_the_bjd_axis(table, source_list):
+    """With BJD on the x axis, the axis along the top has ticks at round UTC
+    times within the plotted range, a label for every tick, and the date."""
+    viewer = LightCurveViewer(table, source_list)
+    viewer.passband.value = "V"
+    viewer.stars.value = (2,)
+    axis = viewer.utc_axis
+    assert axis in viewer.figure.axes
+    assert axis.side == "top"
+    assert axis.scale is viewer.x_scale
+    assert axis.visible is True
+    # V runs from 12:00 to 13:12 TDB on 2022-11-26. With the padding the axis
+    # runs from 11:55 to 13:14 UTC, so 13:15 is just off the end.
+    ticks = np.asarray(axis.tick_values)
+    expected = 2910.0 + np.array([0, 15, 30, 45, 60]) / (24 * 60) + TDB_MINUS_UTC
+    np.testing.assert_allclose(ticks, expected, rtol=0, atol=TICK_TOLERANCE)
+    assert [axis.tick_labels[_tick_label_key(t)] for t in ticks] == [
+        "12:00", "12:15", "12:30", "12:45", "13:00",
+    ]
+    assert len(axis.tick_labels) == len(ticks)
+    assert axis.label == "UTC (light-time corrected) on 2022-11-26"
+
+
+def test_utc_axis_follows_pan_and_zoom(table, source_list):
+    """When the range of the x axis is changed, as panning or zooming in the
+    browser does, the UTC ticks are chosen again for the new range."""
+    viewer = LightCurveViewer(table, source_list)
+    viewer.passband.value = "V"
+    # Zoom out to four days around the data: 2022-11-25 12h to 11-29 12h TDB.
+    viewer.x_scale.min = 2909.0
+    viewer.x_scale.max = 2913.0
+    ticks = np.asarray(viewer.utc_axis.tick_values)
+    assert [viewer.utc_axis.tick_labels[_tick_label_key(t)] for t in ticks] == [
+        "Nov 26", "Nov 27", "Nov 28", "Nov 29",
+    ]
+    assert viewer.utc_axis.label == "UTC date (light-time corrected), 2022"
+    assert np.all((ticks > 2909.0) & (ticks < 2913.0))
+    # "Reset view" brings back the ticks for the points.
+    viewer.fit_axes()
+    assert viewer.utc_axis.label == "UTC (light-time corrected) on 2022-11-26"
+
+
+def test_utc_axis_hidden_with_nothing_plotted(table, source_list):
+    """With no star selected there is no range to label, so the UTC axis is
+    not drawn; it comes back with the points."""
+    viewer = LightCurveViewer(table, source_list)
+    viewer.stars.value = ()
+    assert viewer.utc_axis.visible is False
+    viewer.stars.value = (2,)
+    assert viewer.utc_axis.visible is True
+
+
+def test_no_utc_axis_without_bjd(source_list):
+    """A table with no bjd column has no BJD axis to label, so the UTC axis
+    is never drawn."""
+    viewer = LightCurveViewer(make_table(drop=["bjd"]), source_list)
+    assert viewer.utc_axis.visible is False
+
+
+def test_viewer_opens_with_a_bjd_of_zero(table, source_list):
+    """A file with a nonsense BJD of zero in it still opens and plots: the
+    range then reaches dates there is no calendar for, so the UTC axis is
+    left off, and it is back once the bad point is not plotted."""
+    table["bjd"][2] = 0.0  # star 1, V
+    viewer = LightCurveViewer(table, source_list)
+    viewer.passband.value = "V"
+    viewer.stars.value = (1,)
+    assert scatters(viewer)[0].x.min() == -2457000
+    assert viewer.utc_axis.visible is False
+    viewer.stars.value = (2,)
+    assert viewer.utc_axis.visible is True
+

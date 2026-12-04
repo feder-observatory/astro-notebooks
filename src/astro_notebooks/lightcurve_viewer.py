@@ -8,6 +8,7 @@ from astropy.table import Table
 from astropy.time import Time
 from bqplot import Axis, Figure, LinearScale, Lines, PanZoom, Scatter
 from bqplot.colorschemes import CATEGORY10
+from erfa import ErfaError, ErfaWarning
 
 # Marker names (in the source list) of the stars a student most likely
 # wants to see first. VSX is deliberately not here: a field can have dozens
@@ -37,6 +38,41 @@ PLOT_MIN_WIDTH = "250px"
 DEFAULT_PNG_NAME = "light-curve"
 
 X_AXIS_CHOICES = ("BJD", "Hours since first image", "Airmass")
+
+# Subtracted from the BJD before it is plotted, so that the numbers along the
+# axis are short enough to tell apart. It is what TESS light curves subtract,
+# so times here can be compared with those directly.
+BJD_OFFSET = 2457000
+
+# Said in the label of the UTC axis, so that nobody takes its times for the
+# time on the clock at the telescope (see `utc_ticks`).
+UTC_NOTE = "light-time corrected"
+
+# The most ticks the BJD axis, and the UTC axis along the top of the plot,
+# are given.
+MAX_TICKS = 6
+
+SECONDS_PER_DAY = 86400
+
+# Spacings, in seconds, that the ticks of the UTC axis can have. Those of less
+# than a day each divide a day evenly, so ticks fall on round times of day.
+# The rest are 1, 2 and 5 days and powers of ten times those, up to more days
+# than astropy has dates for.
+UTC_TICK_STEPS = (
+    1, 2, 5, 10, 15, 30,
+    60, 120, 300, 600, 900, 1800,
+    3600, 7200, 10800, 21600, 43200,
+) + tuple(
+    multiple * 10**power * SECONDS_PER_DAY for power in range(9) for multiple in (1, 2, 5)
+)
+
+# Month names for the dates on the UTC axis, which have to be short to fit.
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+# Room around the plot, in pixels. The top needs more when the UTC axis is
+# drawn there, to keep its labels clear of the title.
+PLOT_MARGIN = dict(top=50, bottom=50, left=70, right=20)
+PLOT_MARGIN_TOP_WITH_UTC = 110
 
 # Value of the night dropdown that means every night in the file.
 ALL_NIGHTS = "all"
@@ -213,12 +249,12 @@ def x_axis_values(table, choice, reference_bjd=None):
     Returns
     -------
     values : numpy.ndarray
-        The x values.
+        The x values. For "BJD" they are the BJD less `BJD_OFFSET`.
     label : str
         Label for the axis.
     """
     if choice == "BJD":
-        return _as_float_array(table["bjd"]), "BJD"
+        return _as_float_array(table["bjd"]) - BJD_OFFSET, f"BJD \u2212 {BJD_OFFSET}"
     if choice == "Hours since first image":
         bjd = _as_float_array(table["bjd"])
         if reference_bjd is None:
@@ -227,6 +263,160 @@ def x_axis_values(table, choice, reference_bjd=None):
     if choice == "Airmass":
         return _as_float_array(table["airmass"]), "Airmass"
     raise ValueError(f"Unknown x axis choice: {choice!r}")
+
+
+def round_ticks(low, high, max_ticks=MAX_TICKS):
+    """
+    Choose ticks at round numbers for a range.
+
+    Parameters
+    ----------
+    low, high : float
+        The ends of the range.
+    max_ticks : int, optional
+        The most ticks to give back.
+
+    Returns
+    -------
+    ticks : numpy.ndarray
+        The ticks, in order: multiples of 1, 2 or 5 times a power of ten,
+        as close together as ``max_ticks`` allows. Empty if the range is
+        empty or not finite.
+    decimals : int
+        The number of decimal places it takes to write the ticks out.
+    """
+    if not (np.isfinite(low) and np.isfinite(high) and low < high):
+        return np.array([]), 0
+    exponent = int(np.floor(np.log10((high - low) / max_ticks)))
+    # Counted in whole numbers of 10**exponent, so that the ticks come out
+    # as round as a float can be.
+    unit = 10.0 ** abs(exponent)
+    if exponent < 0:
+        scaled_low, scaled_high = low * unit, high * unit
+    else:
+        scaled_low, scaled_high = low / unit, high / unit
+    # 10 always does it, unless rounding made the exponent one too small (a
+    # range of 0.6 with six ticks, say); then 20 does.
+    for multiple in (1, 2, 5, 10, 20):
+        first = int(np.ceil(scaled_low / multiple))
+        last = int(np.floor(scaled_high / multiple))
+        if last - first + 1 <= max_ticks:
+            break
+    whole = np.arange(first, last + 1) * multiple
+    ticks = whole / unit if exponent < 0 else whole * unit
+    if multiple >= 10:
+        exponent += 1
+    return ticks, max(0, -exponent)
+
+
+def utc_ticks(low, high, max_ticks=MAX_TICKS):
+    """
+    Choose ticks at round UTC times for a range of BJD.
+
+    The BJD is taken to be in the TDB time scale, as stellarphot writes it,
+    and only the time scale is converted: the ticks are at the UTC of the
+    barycentric time. That differs from the time on the clock at the
+    telescope by the light travel time to the barycenter of the solar
+    system, which is at most a little over 8 minutes; the label of the axis
+    says so, with `UTC_NOTE`.
+
+    Parameters
+    ----------
+    low, high : float
+        The ends of the range, as full BJD (not less `BJD_OFFSET`).
+    max_ticks : int, optional
+        The most ticks to give back.
+
+    Returns
+    -------
+    bjd : numpy.ndarray
+        BJD of each tick, in order. Empty if the range is empty or not
+        finite, is too short to have a whole second of UTC in it, or reaches
+        dates so far off (tens of thousands of years) that astropy has no
+        calendar for them.
+    labels : list of str
+        The UTC of each tick. If the ticks are a day or more apart it is the
+        date: the month and day, like "Dec 2", when every tick is in the
+        same year, and otherwise in full, like "2026-12-02". If they are
+        closer it is the time of day, with seconds only if the ticks are
+        less than a minute apart; a tick at midnight is labelled with the
+        month and day that start there, so that the date is on the axis
+        where it changes.
+    title : str
+        Label for the axis. It says that the times are corrected for light
+        travel time, and has in it what the tick labels leave out: the year
+        when they are months and days, and the date the range starts on
+        when they are times of day.
+    """
+    nothing = np.array([]), [], ""
+    if not (np.isfinite(low) and np.isfinite(high) and low < high):
+        return nothing
+    with warnings.catch_warnings():
+        # A date far from the present is a "dubious year" to ERFA, because
+        # the leap seconds there are not known; the ticks are still fine.
+        warnings.simplefilter("ignore", ErfaWarning)
+        try:
+            # Seconds of UTC since MJD 0, counting every day as 86400 of them.
+            start, end = Time([low, high], format="jd", scale="tdb").utc.mjd * SECONDS_PER_DAY
+            for step in UTC_TICK_STEPS:
+                first = int(np.ceil(start / step))
+                last = int(np.floor(end / step))
+                if last - first + 1 <= max_ticks:
+                    break
+            day, second_of_day = np.divmod(np.arange(first, last + 1) * step, SECONDS_PER_DAY)
+            # Each tick is so many seconds after midnight, not that fraction
+            # of its day: a day with a leap second in it is 86401 s long.
+            midnight = Time(day, format="mjd", scale="utc")
+            bjd = (midnight + second_of_day * u.s).tdb.jd
+            date = midnight.ymdhms
+            first_date = Time(start // SECONDS_PER_DAY, format="mjd", scale="utc").ymdhms
+        except ErfaError:
+            # A date too far off for ERFA to work with, as when a file has a
+            # BJD of zero in it.
+            return nothing
+    # Only on a day with a leap second can a tick be (a second) off the end.
+    inside = (bjd >= low) & (bjd <= high)
+    if not inside.any():
+        return nothing
+    bjd, second_of_day, date = bjd[inside], second_of_day[inside], date[inside]
+    full_date = [f"{d['year']:04d}-{d['month']:02d}-{d['day']:02d}" for d in date]
+    month_and_day = [f"{MONTHS[d['month'] - 1]} {d['day']}" for d in date]
+    if step >= SECONDS_PER_DAY:
+        years = set(date["year"])
+        if len(years) == 1:
+            return bjd, month_and_day, f"UTC date ({UTC_NOTE}), {years.pop()}"
+        return bjd, full_date, f"UTC date ({UTC_NOTE})"
+    hour, rest = np.divmod(second_of_day, 3600)
+    minute, second = np.divmod(rest, 60)
+    if step < 60:
+        labels = [f"{h:02d}:{m:02d}:{s:02d}" for h, m, s in zip(hour, minute, second)]
+    else:
+        labels = [f"{h:02d}:{m:02d}" for h, m in zip(hour, minute)]
+    labels = [
+        date if at_midnight else label
+        for label, date, at_midnight in zip(labels, month_and_day, second_of_day == 0)
+    ]
+    # Only the first date, to keep the label short enough for a narrow plot:
+    # each later date is on the tick at the midnight it starts.
+    first_date = f"{first_date['year']:04d}-{first_date['month']:02d}-{first_date['day']:02d}"
+    on_or_from = "on" if start // SECONDS_PER_DAY == end // SECONDS_PER_DAY else "from"
+    return bjd, labels, f"UTC ({UTC_NOTE}) {on_or_from} {first_date}"
+
+
+def _tick_label_key(value):
+    """
+    The key bqplot looks the label of a tick on the UTC axis up by.
+
+    bqplot keeps tick labels in a JavaScript object, and so looks each one
+    up by the text JavaScript turns the tick's value into: the fewest digits
+    that read back as the same number, with no exponent and no ".0" on a
+    whole number. (JavaScript does use an exponent below 0.000001 and from
+    1e21 up. No tick is in either range: ticks are on whole seconds of UTC,
+    which TDB is a fraction of a second off, so the nearest one to zero, at
+    BJD `BJD_OFFSET`, is 0.000002 from it.)
+    """
+    # Adding zero turns -0.0, which would be written "-0", into 0.0.
+    return np.format_float_positional(float(value) + 0.0, trim="-")
 
 
 def bin_points(bjd, x, y, err, keys, bin_minutes):
@@ -519,6 +709,10 @@ class LightCurveViewer(ipw.HBox):
     ----------
     figure : `bqplot.Figure`
         The plot. It is never replaced, only its ``marks`` are.
+    utc_axis : `bqplot.Axis`
+        The axis along the top of the plot that gives the UTC date and time
+        of the BJD along the bottom (see `utc_ticks`). Only drawn when the
+        x axis is BJD.
     night : `ipywidgets.Dropdown`
         The night to plot, or `ALL_NIGHTS`. Only shown in the controls when
         the file has more than one night.
@@ -590,16 +784,24 @@ class LightCurveViewer(ipw.HBox):
 
         self.x_scale = LinearScale()
         self.y_scale = LinearScale()
+        # On the same scale as the bottom axis, so its ticks stay with the
+        # points when the plot is panned or zoomed. No grid lines: the bottom
+        # axis already draws them, and these ticks are in other places.
+        self.utc_axis = Axis(
+            scale=self.x_scale, side="top", label="", grid_lines="none", visible=False
+        )
+        self._bottom_axis = Axis(scale=self.x_scale, label="", num_ticks=6)
         self.figure = Figure(
             marks=[],
             axes=[
-                Axis(scale=self.x_scale, label="", num_ticks=6),
+                self._bottom_axis,
                 Axis(scale=self.y_scale, orientation="vertical", label=""),
+                self.utc_axis,
             ],
             title="",
             legend_location="top-right",
             min_aspect_ratio=1.2,
-            fig_margin=dict(top=50, bottom=50, left=70, right=20),
+            fig_margin=dict(PLOT_MARGIN),
             # bqplot's own toolbar is left out: its reset button puts back
             # the axis ranges from when pan/zoom was first switched on, which
             # are stale once another star or quantity has been plotted.
@@ -679,6 +881,10 @@ class LightCurveViewer(ipw.HBox):
             widget.observe(self._on_change, names="value")
         self.title.observe(self._on_title, names="value")
         self.pan_zoom.observe(self._on_pan_zoom, names="value")
+        # Panning and zooming change the range in the browser; the BJD and
+        # UTC ticks are chosen here, so they have to be chosen again when it
+        # does.
+        self.x_scale.observe(lambda change: self._update_time_ticks(), names=["min", "max"])
         self.reset_view.on_click(lambda button: self.fit_axes())
         self.save_png.on_click(
             lambda button: self.figure.save_png(png_file_name(self.title.value))
@@ -918,8 +1124,50 @@ class LightCurveViewer(ipw.HBox):
         are plotted now.
         """
         marks = self.figure.marks
-        self._set_range(self.x_scale, [m.x for m in marks])
+        # The two ends of the x range are set one after the other; the ticks
+        # wait for both.
+        with self.x_scale.hold_trait_notifications():
+            self._set_range(self.x_scale, [m.x for m in marks])
         self._set_range(self.y_scale, [m.y for m in marks])
+        # Even if the range is as it was, the choice of x axis may not be.
+        self._update_time_ticks()
+
+    def _update_time_ticks(self):
+        """
+        Choose the ticks of the BJD axis and of the UTC axis above the plot.
+
+        They are for the range the x axis has now. The BJD axis gets ticks at
+        round numbers, written out in full: left to itself, bqplot spaces
+        ticks evenly between the ends of the axis and writes a number this
+        long with an exponent. The UTC axis gets ticks at round UTC times; it
+        is not drawn unless the x axis is BJD, or if there is nothing to put
+        a tick on.
+        """
+        low, high = self.x_scale.min, self.x_scale.max
+        is_bjd = self.x_axis.value == "BJD" and None not in (low, high) and low < high
+        bjd_ticks, bjd_format = None, None
+        ticks, labels, title = np.array([]), [], ""
+        if is_bjd:
+            bjd_ticks, decimals = round_ticks(low, high)
+            bjd_format = f".{decimals}f"
+            ticks, labels, title = utc_ticks(low + BJD_OFFSET, high + BJD_OFFSET)
+            ticks = ticks - BJD_OFFSET
+        with self._bottom_axis.hold_sync():
+            # With neither set, the axis goes back to bqplot's own ticks.
+            self._bottom_axis.tick_values = bjd_ticks
+            self._bottom_axis.tick_format = bjd_format
+        show = len(labels) > 0
+        # All in one message, so the browser never draws new ticks with the
+        # labels of the old ones.
+        with self.utc_axis.hold_sync():
+            self.utc_axis.tick_values = ticks
+            self.utc_axis.tick_labels = {
+                _tick_label_key(tick): label for tick, label in zip(ticks, labels)
+            }
+            self.utc_axis.label = title
+            self.utc_axis.visible = show
+        top = PLOT_MARGIN_TOP_WITH_UTC if show else PLOT_MARGIN["top"]
+        self.figure.fig_margin = dict(PLOT_MARGIN, top=top)
 
     @staticmethod
     def _set_range(scale, arrays):
