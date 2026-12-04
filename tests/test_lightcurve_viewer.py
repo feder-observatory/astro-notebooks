@@ -885,30 +885,23 @@ def test_cursor_readout_mouse_interaction(table, source_list):
     assert viewer.cursor_readout.value == ""
 
 
-def test_cursor_readout_bjd_gives_utc(table, source_list):
+def test_cursor_readout_bjd(table, source_list):
     """
     With BJD on the x axis, the readout gives BJD less the offset to five
-    places and the UTC of it to the second: TDB midnight plus TDB - UTC is
-    UTC midnight on 2022-11-27 (MJD 59910).
+    places, labelled as the axis is, and y to four. The UTC is left to the
+    axis along the top.
     """
     viewer = LightCurveViewer(table, source_list)
     viewer.quantity.value = "Relative flux"
     assert viewer.x_axis.value == "BJD"
-    x = 2459910.5 + TDB_MINUS_UTC - BJD_OFFSET
-    move_mouse(viewer, x, 1.023456)
-    assert readout_text(viewer) == (
-        f"BJD \u2212 2457000 = {x:.5f} "
-        "(UTC 2022-11-27 00:00:00, light-time corrected); Relative flux = 1.0235"
-    )
-    # Two seconds later, rounded to the second.
-    move_mouse(viewer, x + 2.4 / 86400, 1.0)
-    assert "(UTC 2022-11-27 00:00:02, light-time corrected)" in readout_text(viewer)
+    move_mouse(viewer, 2910.123456, 1.023456)
+    assert readout_text(viewer) == "BJD \u2212 2457000 = 2910.12346; Relative flux = 1.0235"
 
 
-def test_cursor_readout_hours_and_airmass_have_no_utc(table, source_list):
+def test_cursor_readout_hours_and_airmass(table, source_list):
     """
     For hours since the first image and for airmass, the readout gives x
-    with the label of the axis, and y, and no UTC.
+    to four places with the label of the axis, and y.
     """
     viewer = LightCurveViewer(table, source_list)
     viewer.quantity.value = "Relative flux"

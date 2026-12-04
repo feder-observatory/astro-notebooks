@@ -1068,17 +1068,9 @@ class LightCurveViewer(ipw.HBox):
             # wrap onto more than one line) and the buttons under it do not jump.
             self.cursor_readout.layout.visibility = "hidden"
             return
-        is_bjd = self.x_axis.value == "BJD"
-        x_text = f"{self._bottom_axis.label} = {x:.{5 if is_bjd else 4}f}"
-        if is_bjd:
-            try:
-                with warnings.catch_warnings():
-                    # See `utc_ticks` for why both of these.
-                    warnings.simplefilter("ignore", ErfaWarning)
-                    utc = Time(x + BJD_OFFSET, format="jd", scale="tdb", precision=0).utc.iso
-                x_text += f" (UTC {utc}, {UTC_NOTE})"
-            except ErfaError:
-                pass
+        # Five places of a day is about a second.
+        places = 5 if self.x_axis.value == "BJD" else 4
+        x_text = f"{self._bottom_axis.label} = {x:.{places}f}"
         # Lines closer than ipywidgets' own spacing, for when it wraps in a
         # narrow window.
         self.cursor_readout.value = (
