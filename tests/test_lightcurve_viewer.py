@@ -3441,8 +3441,9 @@ def test_save_time_writes_one_row_per_label(peak_file):
     **Save time** is off until there is a fit. Saving writes the fit, as it
     is in ``fit_result``, to a file of the night beside the photometry file,
     with units, a note that the time is in TDB, the excluded image in the
-    range named, and who saved it. Saving again with the same label replaces
-    the row; another label adds one. The note goes when the range changes.
+    range named, and who saved it. Changing the curve hides the note, since
+    the fit it was about is gone. Saving again with the same label replaces
+    the row; another label adds one.
     """
     viewer = LightCurveViewer(make_peak_table())
     assert viewer.save_time.disabled
@@ -3468,7 +3469,9 @@ def test_save_time_writes_one_row_per_label(peak_file):
     assert (row["n_images"], row["n_excluded"], row["excluded_files"]) == (16, 1, "image-10.fits")
     assert (row["photometry_file"], row["saved_by"]) == ("photometry.ecsv", user_name())
     assert saved["bjd"].unit == u.day and saved["bjd_error"].unit == u.day
+    assert saved["start"].unit == u.day and saved["end"].unit == u.day
     assert saved["ra"].unit == u.deg and "TDB" in saved["bjd"].description
+    assert saved["bjd"].description.startswith("Fitted time")
 
     viewer.fit_degree.value = 3
     assert viewer.time_status.layout.visibility == "hidden"
@@ -3530,3 +3533,22 @@ def test_a_time_that_cannot_be_saved_is_not(peak_file):
     no_night["night"] = np.nan
     viewer = fitted_viewer(no_night)
     assert viewer.fit_result is not None and viewer.save_time.disabled
+
+
+def test_labels_match_however_they_are_typed(peak_file):
+    """
+    Saving twice with no label leaves one row, said to be in place of the
+    earlier one (an empty label is read back from the file as missing), and
+    a label typed with spaces round it is the same label as without them.
+    """
+    viewer = fitted_viewer(peak_file)
+    path = peak_file.with_name(TIMES_FILE)
+    viewer.save_time.click()
+    viewer.save_time.click()
+    assert time_text(viewer) == f"Saved in {TIMES_FILE}, in place of the earlier one"
+    viewer.time_label.value = "primary"
+    viewer.save_time.click()
+    viewer.time_label.value = " primary "
+    viewer.save_time.click()
+    assert time_text(viewer) == f"Saved in {TIMES_FILE}, in place of the earlier one"
+    assert list(Table.read(path, format="ascii.ecsv")["label"].filled("")) == ["", "primary"]
