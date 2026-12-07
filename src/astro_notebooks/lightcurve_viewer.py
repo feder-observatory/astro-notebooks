@@ -1669,9 +1669,11 @@ class LightCurveViewer(ipw.HBox):
             nearest = (distance.min(), int(np.argmin(distance)), series)
             if best is None or nearest[0] < best[0]:
                 best, night = nearest, None
-            elif nearest[0] == best[0] and series[7] is not None:
+            elif nearest[0] == best[0] and series[7] is not None and best[2][7] is None:
                 # The point of a night of one image is where that image is.
-                night = nearest
+                # Only of the same star: another star can be there as well.
+                if night is None and series[6] == best[2][6]:
+                    night = nearest
         if best is None or best[0] > CLICK_TOLERANCE:
             return
         self._select(best[2], best[1])
@@ -1971,7 +1973,7 @@ class LightCurveViewer(ipw.HBox):
                 )
                 faded.append(scatter)
                 self._add_series(
-                    scatter, f"{label}, single image", shift, err, files, table_rows
+                    scatter, f"{label}, single image", shift, err, files, table_rows, star_id
                 )
                 if show_errors:
                     faded.append(self._error_bars(x, y, err, color, UNBINNED_OPACITY))
@@ -2053,7 +2055,7 @@ class LightCurveViewer(ipw.HBox):
             The row of the table each point is from; None if the points are
             bins of several images.
         star_id : int or None, optional
-            The star the points are of; only needed with ``nights``.
+            The star the points are of; None for excluded points.
         nights : numpy.ndarray or None, optional
             The night (see `night_keys`) each point is the average of; None
             unless each point is a whole night.
@@ -2223,15 +2225,20 @@ class LightCurveViewer(ipw.HBox):
         dict
             A row of the table of saved measurements. The averages
             (see `night_measurement`) are of the images of the star that
-            night that have a time and are not in ``excluded_rows``.
+            night that have a time, are on the plot (an image with no
+            airmass is not on a plot against airmass) and are not in
+            ``excluded_rows``, so that they are of the images of the point
+            that was clicked.
         """
         ids = np.asarray(self.table["star_id"]).astype(int)
         bjd = _as_float_array(self.table["bjd"])
+        x, _ = x_axis_values(self.table, self.x_axis.value)
         in_night = (
             self._passband_rows()
             & (ids == star_id)
             & (self._night_keys == night)
             & np.isfinite(bjd)
+            & np.isfinite(x)
         )
         rows = np.flatnonzero(in_night)
         out = np.isin(rows, list(self.excluded_rows))
@@ -2242,7 +2249,9 @@ class LightCurveViewer(ipw.HBox):
             if name in self.table.colnames and used.size:
                 value = self.table[name][used[0]]
                 if not np.ma.is_masked(value):
-                    position[name] = float(u.Quantity(value, u.deg).value)
+                    # One value of a plain table has lost the unit of its column.
+                    unit = self.table[name].unit or u.deg
+                    position[name] = float(u.Quantity(value, unit).to_value(u.deg))
         excluded_files = ""
         if "file" in self.table.colnames:
             names = np.asarray(self.table["file"]).astype(str)

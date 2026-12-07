@@ -2368,6 +2368,46 @@ def test_night_of_one_image_can_be_saved(tmp_path):
     assert row["mag_cal"] == pytest.approx(12.0)
 
 
+def test_save_is_of_the_star_shown_when_two_stars_are_at_one_place(tmp_path):
+    """
+    With one image each, two stars shown as relative flux are both exactly
+    1 at the same time, so every point is at the same place. A click there
+    shows star 1, and it is star 1 that is saved, not the other star, whose
+    point of the night is at that place too.
+    """
+    table = make_measurement_table()
+    path = tmp_path / "photometry.ecsv"
+    table[table["file"] == "image-V-0.fits"].write(path)
+    viewer = night_viewer(path, quantity="Relative flux")
+    viewer.stars.value = (1, 2)
+    click_night(viewer)
+    assert "1, single image" in point_text(viewer)
+    viewer.save_measurement.click()
+    assert list(saved_rows(path)["star_id"]) == [1]
+
+
+def test_image_that_is_not_on_the_plot_is_not_in_the_saved_average(tmp_path):
+    """
+    Plotted against airmass, an image with no airmass is not on the plot,
+    so it is not in the point of the night that is clicked either. The
+    saved average is of the same images as that point: 12.2 from three
+    images, not 12.4 from four.
+    """
+    table = make_measurement_table()
+    table["airmass"] = np.linspace(1.1, 1.3, len(table))
+    table["airmass"][3] = np.nan
+    path = tmp_path / "photometry.ecsv"
+    table.write(path)
+    viewer = night_viewer(path)
+    viewer.x_axis.value = "Airmass"
+    click_night(viewer)
+    assert "Calibrated magnitude = 12.2000" in point_text(viewer)
+    viewer.save_measurement.click()
+    (row,) = saved_rows(path)
+    assert row["mag_cal"] == pytest.approx(12.2)
+    assert (row["n_images"], row["n_excluded"]) == (3, 0)
+
+
 def test_no_save_for_images_whose_night_cannot_be_told():
     """
     Images with nothing in the night column of the photometry file are
@@ -2435,8 +2475,9 @@ def test_saved_measurement_is_not_scaled_or_offset(measurement_file):
 def test_position_is_saved_in_degrees():
     """
     The position saved is in degrees whatever the unit of the column: a
-    right ascension of 10 hours is saved as 150 degrees. A table with no
-    position gives NaN, not an error.
+    right ascension of 10 hours is saved as 150 degrees, whether the table
+    keeps its units on each value (a QTable) or only on the column (a plain
+    Table). A table with no position gives NaN, not an error.
     """
     table = make_measurement_table()
     table["ra"] = np.full(len(table), 10.0) * u.hourangle
@@ -2445,6 +2486,8 @@ def test_position_is_saved_in_degrees():
     row = viewer.measurement_row(1, viewer._night_keys[0])
     assert row["ra"] == pytest.approx(150.0)
     assert np.isnan(row["dec"])
+    plain = night_viewer(Table(table))
+    assert plain.measurement_row(1, plain._night_keys[0])["ra"] == pytest.approx(150.0)
 
 
 def test_missing_position_is_saved_as_nan():
