@@ -23,9 +23,11 @@ from astro_notebooks.lightcurve_viewer import (
     PLOT_MARGIN_TOP_WITH_UTC,
     EXCLUSION_COLUMNS,
     MEASUREMENT_COLUMNS,
+    SCATTER_BAND_OPACITY,
     LightCurveViewer,
     available_quantities,
     bin_points,
+    bin_spread,
     measurement_text,
     measurements_file_name,
     night_measurement,
@@ -1041,7 +1043,7 @@ def test_click_nearest_point_in_pixels(table, source_list):
     viewer.x_scale.min, viewer.x_scale.max = 1.0, 2.0
     viewer.y_scale.min, viewer.y_scale.max = 0.0, 0.01
     mark.x, mark.y = np.array([1.5, 1.505]), np.array([0.005, 0.0052])
-    viewer._series = [(mark, "", mark.y, None, None, None, None, None)]
+    viewer._series = [(mark, "", mark.y, None, None, None, None, None, None)]
     # On 500 x 300 pixels: point 0 is 1 pixel right and 6 pixels down;
     # point 1 is 1.5 pixels left and 0 pixels down. Point 0 is nearer
     # in axis units, point 1 on the screen.
@@ -2878,3 +2880,208 @@ def test_measurements_of_another_photometry_file_are_not_read(measurement_file):
     viewer.save_measurement.click()
     assert len(viewer.measurements) == 1
     assert (folder / NIGHT_FILE).is_file()
+
+
+def test_bin_spread_gives_the_extent_and_scatter_of_each_bin():
+    """
+    Known answer: images every 4 minutes in 10-minute bins of 3, 2 and 1
+    images. Each bin runs from the x of its first image to the x of its
+    last (x here is twice the minutes, to show it is x and not the time
+    that is given back), and its scatter is the sample standard deviation
+    of its y: 1 for 1, 2, 3; root two for 4, 6; not a number for one image.
+    """
+    minutes = np.array([0, 4, 8, 12, 16, 20.0])
+    bjd = 2460000.0 + minutes / (24 * 60)
+    y = np.array([1.0, 2, 3, 4, 6, 6])
+    keys = np.zeros(6, dtype=int)
+    low, high, scatter = bin_spread(bjd, 2 * minutes, y, keys, 10)
+    np.testing.assert_allclose(low, [0, 24, 40])
+    np.testing.assert_allclose(high, [16, 32, 40])
+    np.testing.assert_allclose(scatter[:2], [1, np.sqrt(2)])
+    assert np.isnan(scatter[2])
+
+
+def test_bin_spread_is_in_step_with_bin_points():
+    """
+    The bins come back in the order `bin_points` gives them, whatever order
+    the points are in: nights are not mixed, a point with no time is in no
+    bin, and a night start that is given is used. Here the second night is
+    first in the arrays, and a one-day bin that starts at 9.5 would split
+    neither night.
+    """
+    bjd = np.array([11.0, 10.0, 10.001, np.nan, 11.001])
+    y = np.array([5.0, 1.0, 3.0, 100.0, 9.0])
+    keys = np.array([8, 7, 7, 7, 8])
+    starts = {7: 9.5}
+    _, by, _, bkeys = bin_points(bjd, bjd, y, None, keys, np.inf, starts)
+    low, high, scatter = bin_spread(bjd, bjd, y, keys, np.inf, starts)
+    np.testing.assert_array_equal(bkeys, [7, 8])
+    np.testing.assert_allclose(by, [2, 7])
+    np.testing.assert_allclose(low, [10.0, 11.0])
+    np.testing.assert_allclose(high, [10.001, 11.001])
+    np.testing.assert_allclose(scatter, [np.sqrt(2), np.sqrt(8)])
+
+
+def test_bin_spread_without_binning_is_one_image_per_point():
+    """
+    With a bin width of zero `bin_points` gives the points back as they
+    are, so each "bin" is one image: it starts and ends at that image and
+    has no scatter.
+    """
+    bjd = np.array([1.0, 2.0])
+    x, y, keys = np.array([5.0, 6.0]), np.array([3.0, 4.0]), np.zeros(2, dtype=int)
+    low, high, scatter = bin_spread(bjd, x, y, keys, 0)
+    np.testing.assert_array_equal(low, x)
+    np.testing.assert_array_equal(high, x)
+    assert np.isnan(scatter).all()
+
+
+def band_box(viewer):
+    """The left, right, bottom and top of the shading of the scatter on the plot."""
+    band = viewer.scatter_band
+    return np.min(band.x), np.max(band.x), np.min(band.y), np.max(band.y)
+
+
+def test_clicking_a_binned_point_shades_the_scatter_of_its_images():
+    """
+    Nothing is shaded until a binned point is clicked. Then a faint band in
+    the colour of the star is drawn behind every point: across, from the
+    first to the last of the images the point is the average of; up and
+    down, one sample standard deviation of those images either side of the
+    point. The axes stay as they were.
+    """
+    viewer = night_viewer(make_measurement_table())
+    assert viewer.scatter_band is None
+    axes = (viewer.x_scale.min, viewer.x_scale.max, viewer.y_scale.min, viewer.y_scale.max)
+    images, point = scatters(viewer)[0], night_point(viewer)
+    click_night(viewer)
+    band = viewer.scatter_band
+    assert viewer.figure.marks[0] is band
+    scatter = np.std(images.y, ddof=1)
+    assert scatter == pytest.approx(np.std([12.0, 12.1, 12.5, 13.0], ddof=1))
+    assert band_box(viewer) == pytest.approx(
+        (images.x.min(), images.x.max(), point.y[0] - scatter, point.y[0] + scatter)
+    )
+    assert band.fill_colors == point.colors
+    assert band.fill_opacities == [SCATTER_BAND_OPACITY]
+    assert 0 < SCATTER_BAND_OPACITY <= 0.25
+    # Only the fill is seen, with no line round it, and it is not in the
+    # legend. The line is hidden by its width: in the browser the fill is
+    # part of the line, so a line made fully transparent takes the fill
+    # with it.
+    assert band.stroke_width == 0
+    assert 0 not in band.opacities
+    assert not band.display_legend
+    assert axes == (
+        viewer.x_scale.min, viewer.x_scale.max, viewer.y_scale.min, viewer.y_scale.max
+    )
+
+
+def test_shading_goes_when_a_single_image_is_clicked_or_the_plot_changes():
+    """
+    The band belongs to the binned point that is selected. Clicking a
+    single image takes it off the plot, clicking the binned point again
+    puts one back, and so does not pile bands up; drawing the plot again
+    (here, for another quantity) takes it off too. A band that is taken off
+    is closed, so it does not stay registered with ipywidgets.
+    """
+    from ipywidgets import Widget
+
+    viewer = night_viewer(make_measurement_table())
+    count = len(viewer.figure.marks)
+    registered = set(Widget._active_widgets)
+    click_night(viewer)
+    first = viewer.scatter_band
+    assert len(viewer.figure.marks) == count + 1
+    images = scatters(viewer)[0]
+    click(viewer, images.x[0], images.y[0])
+    assert viewer.scatter_band is None
+    assert first not in viewer.figure.marks
+    assert len(viewer.figure.marks) == count
+    assert first.comm is None
+    assert set(Widget._active_widgets) == registered
+
+    click_night(viewer)
+    click_night(viewer)
+    second = viewer.scatter_band
+    assert len(viewer.figure.marks) == count + 1
+    viewer.quantity.value = "Relative flux"
+    assert viewer.scatter_band is None
+    assert len(viewer.figure.marks) == count
+    assert second.comm is None
+
+
+def test_shading_is_of_the_bin_that_was_clicked():
+    """
+    With bins shorter than the night, the band covers the images of the
+    bin clicked and no others: here the second 30 minute bin, which holds
+    images 3 and 4 (43 and 58 minutes after the first).
+    """
+    viewer, table, rows = one_star_viewer()
+    viewer.bin_minutes.value = 30
+    images, bins = scatters(viewer)
+    click(viewer, bins.x[1], bins.y[1])
+    scatter = np.std(images.y[3:5], ddof=1)
+    assert scatter == pytest.approx(np.std(np.asarray(table["mag_inst"][rows])[3:5], ddof=1))
+    assert band_box(viewer) == pytest.approx(
+        (images.x[3], images.x[4], bins.y[1] - scatter, bins.y[1] + scatter)
+    )
+
+
+def test_bin_of_one_image_has_no_shading():
+    """
+    One image has no scatter, so a bin holding a single image is not
+    shaded: with 10 minute bins every image, 14.4 minutes apart, is alone,
+    and selecting one adds nothing to the plot. (It is selected directly: a
+    click there picks the single image, which is at the same place.)
+    """
+    viewer, _, _ = one_star_viewer()
+    viewer.bin_minutes.value = 10
+    images, bins = scatters(viewer)
+    assert len(bins.x) == len(images.x)
+    before = list(viewer.figure.marks)
+    viewer._select([series for series in viewer._series if series[0] is bins][0], 2)
+    assert bins.selected == [2]
+    assert viewer.scatter_band is None
+    assert list(viewer.figure.marks) == before
+
+
+def test_shading_leaves_out_excluded_images():
+    """
+    An image left out of the average is left out of the band as well: with
+    the fourth image excluded the band ends at the third, and its height is
+    the scatter of the first three magnitudes about their mean.
+    """
+    viewer = night_viewer(make_measurement_table())
+    exclude_image(viewer, 3)
+    images, point = scatters(viewer)[0], night_point(viewer)
+    assert len(images.x) == 3
+    click_night(viewer)
+    scatter = np.std([12.0, 12.1, 12.5], ddof=1)
+    assert band_box(viewer) == pytest.approx(
+        (images.x[0], images.x[2], point.y[0] - scatter, point.y[0] + scatter)
+    )
+
+
+def test_shading_with_several_nights_on_the_plot():
+    """
+    With every night on the plot the bins of each night are a mark of their
+    own, and the band is still of the bin clicked: the second bin of the
+    second night holds images 3 and 4 of that night, 0.1 magnitude apart.
+    """
+    viewer = LightCurveViewer(make_two_night_table())
+    viewer.stars.value = (1,)
+    viewer.bin_minutes.value = 30
+    images = faded(viewer)[0]
+    second_night = binned(viewer)[1]
+    click(viewer, second_night.x[1], second_night.y[1])
+    scatter = 0.1 / np.sqrt(2)
+    assert band_box(viewer) == pytest.approx(
+        (
+            images.x[N_POINTS + 3],
+            images.x[N_POINTS + 4],
+            second_night.y[1] - scatter,
+            second_night.y[1] + scatter,
+        )
+    )
+    assert viewer.scatter_band.fill_colors == second_night.colors

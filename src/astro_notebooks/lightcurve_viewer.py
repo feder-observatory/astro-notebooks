@@ -59,6 +59,10 @@ CLICK_TOLERANCE = 10
 # How the point last clicked on is marked.
 SELECTED_STYLE = {"stroke": "black", "stroke-width": 2}
 
+# How solid the band is that shows the scatter of the images of a binned
+# point that has been clicked: faint, so the points show through it.
+SCATTER_BAND_OPACITY = 0.15
+
 # How a point left out of the averages is drawn: a grey cross, with no error
 # bar, so that it stands apart from the points of every star.
 EXCLUDED_COLOR = "gray"
@@ -656,35 +660,90 @@ def bin_points(bjd, x, y, err, keys, bin_minutes, night_starts=None):
     """
     if not bin_minutes or bin_minutes <= 0:
         return x, y, err, keys
+    numbers, bin_keys = _bin_numbers(bjd, keys, bin_minutes, night_starts)
+    out_x = np.empty(len(bin_keys))
+    out_y = np.empty(len(bin_keys))
+    out_err = np.empty(len(bin_keys)) if err is not None else None
+    for n in range(len(bin_keys)):
+        members = numbers == n
+        out_x[n] = x[members].mean()
+        out_y[n] = y[members].mean()
+        if err is not None:
+            out_err[n] = np.sqrt(np.sum(err[members] ** 2)) / members.sum()
+    return out_x, out_y, out_err, bin_keys
+
+
+def bin_spread(bjd, x, y, keys, bin_minutes, night_starts=None):
+    """
+    How far the points of each bin of `bin_points` are spread out.
+
+    Parameters
+    ----------
+    bjd, x, y, keys, bin_minutes, night_starts
+        As for `bin_points`.
+
+    Returns
+    -------
+    x_low, x_high, scatter : numpy.ndarray
+        One entry per bin, the same bins in the same order as `bin_points`
+        gives. ``x_low`` and ``x_high`` are the smallest and largest ``x``
+        of the points in the bin, and ``scatter`` the sample standard
+        deviation of their ``y``, which is NaN for a bin of one point. With
+        no binning each point is a bin of its own.
+    """
+    if not bin_minutes or bin_minutes <= 0:
+        return x, x, np.full(len(x), np.nan)
+    numbers, bin_keys = _bin_numbers(bjd, keys, bin_minutes, night_starts)
+    x_low = np.empty(len(bin_keys))
+    x_high = np.empty(len(bin_keys))
+    scatter = np.full(len(bin_keys), np.nan)
+    for n in range(len(bin_keys)):
+        members = numbers == n
+        x_low[n] = x[members].min()
+        x_high[n] = x[members].max()
+        if members.sum() > 1:
+            scatter[n] = np.std(y[members], ddof=1)
+    return x_low, x_high, scatter
+
+
+def _bin_numbers(bjd, keys, bin_minutes, night_starts=None):
+    """
+    Which bin of time each point of one star is in.
+
+    Parameters
+    ----------
+    bjd, keys, bin_minutes, night_starts
+        As for `bin_points`; ``bin_minutes`` must be more than zero.
+
+    Returns
+    -------
+    numbers : numpy.ndarray
+        The bin of each point, counted from zero in order of time (nights
+        by the time their bins start, then the bins of a night in turn);
+        -1 for a point with no time, which is in no bin.
+    bin_keys : numpy.ndarray
+        The night of each bin.
+    """
     good = np.isfinite(bjd)
-    bjd, x, y, keys = bjd[good], x[good], y[good], keys[good]
-    if err is not None:
-        err = err[good]
-    if bjd.size == 0:
-        return x, y, err, keys
+    numbers = np.full(len(bjd), -1, dtype=np.int64)
+    if not good.any():
+        return numbers, keys[good]
     width = bin_minutes / (24 * 60)
-    index = np.empty(bjd.size, dtype=np.int64)
+    index = np.zeros(len(bjd), dtype=np.int64)
     night_start = {}
-    for key in np.unique(keys):
-        in_night = keys == key
+    for key in np.unique(keys[good]):
+        in_night = good & (keys == key)
         night_start[key] = (night_starts or {}).get(key, bjd[in_night].min())
         index[in_night] = np.floor(
             (bjd[in_night] - night_start[key]) / width
         ).astype(np.int64)
     # Bins in time order: nights by their first image, then bin number.
-    bins = sorted({(night_start[k], k, i) for k, i in zip(keys, index)})
-    out_x = np.empty(len(bins))
-    out_y = np.empty(len(bins))
-    out_err = np.empty(len(bins)) if err is not None else None
-    out_keys = np.empty(len(bins), dtype=keys.dtype)
+    bins = sorted({(night_start[k], k, i) for k, i in zip(keys[good], index[good])})
+    bin_keys = np.empty(len(bins), dtype=keys.dtype)
     for n, (_, key, i) in enumerate(bins):
-        members = (keys == key) & (index == i)
-        out_x[n] = x[members].mean()
-        out_y[n] = y[members].mean()
-        out_keys[n] = key
-        if err is not None:
-            out_err[n] = np.sqrt(np.sum(err[members] ** 2)) / members.sum()
-    return out_x, out_y, out_err, out_keys
+        numbers[good & (keys == key) & (index == i)] = n
+        bin_keys[n] = key
+    return numbers, bin_keys
 
 
 def night_measurement(table, rows):
@@ -1348,6 +1407,12 @@ class LightCurveViewer(ipw.HBox):
         there can never be one: when the viewer was given a table rather
         than a file, or the table has no ``file``, ``xcenter`` or
         ``ycenter`` column.
+    scatter_band : `bqplot.Lines` or None
+        A faint band behind the points, shown while a binned point of more
+        than one image is selected: across, from the first to the last of
+        the images the point is the average of; up and down, one sample
+        standard deviation of those images either side of the point. None
+        when there is no band on the plot.
     exclude_point : `ipywidgets.Button`
         Leaves the single-image point last clicked out of the averages of
         the binned points, or, if it is already left out, puts it back. It
@@ -1522,6 +1587,7 @@ class LightCurveViewer(ipw.HBox):
         # What was plotted, for finding the point that is clicked on: one
         # entry per scatter mark (see `_redraw`).
         self._series = []
+        self.scatter_band = None
         self.excluded_rows = set()
         # The row of the table of the single-image point last clicked, or
         # None when none is selected.
@@ -1882,7 +1948,8 @@ class LightCurveViewer(ipw.HBox):
         i : int
             Which point of it.
         """
-        mark, label, values, errors, files, rows, star_id, nights = series
+        mark, label, values, errors, files, rows, star_id, nights, spread = series
+        self._shade_scatter(mark, i, spread)
         self._selected_row = None if rows is None else int(rows[i])
         self._selected_night = None if nights is None else (int(star_id), int(nights[i]))
         self.save_measurement.disabled = self._selected_night is None
@@ -2021,6 +2088,8 @@ class LightCurveViewer(ipw.HBox):
         # What was saved may not be what is plotted any more.
         self.save_status.layout.visibility = "hidden"
         self._hide_cutout()
+        # Taken off the plot, and closed, with the other marks below.
+        self.scatter_band = None
         self._series = []
         self._selected_row = None
         self._selected_night = None
@@ -2154,6 +2223,9 @@ class LightCurveViewer(ipw.HBox):
                     faded.append(self._error_bars(x, y, err, color, UNBINNED_OPACITY))
                 # A bin is of several images, so it has no one file.
                 files = table_rows = None
+            spread = None
+            if bin_minutes and bin_minutes > 0:
+                spread = bin_spread(bjd, x, y, star_keys, bin_minutes, night_starts)
             x, y, err, star_keys = bin_points(
                 bjd, x, y, err, star_keys, bin_minutes, night_starts
             )
@@ -2187,6 +2259,7 @@ class LightCurveViewer(ipw.HBox):
                     None if table_rows is None else table_rows[in_group],
                     star_id,
                     star_keys[in_group] if whole_night else None,
+                    None if spread is None else tuple(part[in_group] for part in spread),
                 )
             if show_errors:
                 marks.append(self._error_bars(x, y, err, color))
@@ -2194,7 +2267,16 @@ class LightCurveViewer(ipw.HBox):
         self.fit_axes()
 
     def _add_series(
-        self, scatter, label, shift, errors, files=None, rows=None, star_id=None, nights=None
+        self,
+        scatter,
+        label,
+        shift,
+        errors,
+        files=None,
+        rows=None,
+        star_id=None,
+        nights=None,
+        spread=None,
     ):
         """
         Keep what is needed to show the value of a point of ``scatter`` when it is clicked.
@@ -2221,10 +2303,59 @@ class LightCurveViewer(ipw.HBox):
         nights : numpy.ndarray or None, optional
             The night (see `night_keys`) each point is the average of; None
             unless each point is a whole night.
+        spread : tuple of numpy.ndarray or None, optional
+            For points that are bins of several images, where on the x axis
+            the images of each start and end and the scatter of their
+            values (see `bin_spread`); None if each point is one image.
         """
         self._series.append(
-            (scatter, label, scatter.y - shift, errors, files, rows, star_id, nights)
+            (scatter, label, scatter.y - shift, errors, files, rows, star_id, nights, spread)
         )
+
+    def _shade_scatter(self, mark, i, spread):
+        """
+        Shade the scatter of the images a binned point is the average of.
+
+        The band runs from the first to the last of those images, and one
+        sample standard deviation of their values either side of the point.
+        It is put behind every other mark. A band already on the plot is
+        taken off, and none is put on for a point that is one image.
+
+        Parameters
+        ----------
+        mark : `bqplot.Scatter`
+            The plotted points the selected point is one of.
+        i : int
+            Which point of it.
+        spread : tuple of numpy.ndarray or None
+            What `_add_series` was given for the points of ``mark``.
+        """
+        old = self.scatter_band
+        band = None
+        if spread is not None and np.isfinite(spread[2][i]):
+            low, high, scatter = (float(part[i]) for part in spread)
+            middle = float(mark.y[i])
+            band = Lines(
+                x=[low, high, high, low],
+                y=[middle - scatter, middle - scatter, middle + scatter, middle + scatter],
+                scales={"x": self.x_scale, "y": self.y_scale},
+                fill="inside",
+                close_path=True,
+                fill_colors=list(mark.colors),
+                fill_opacities=[SCATTER_BAND_OPACITY],
+                # Only the fill is wanted, not a line round it. The line is
+                # hidden by its width and not its opacity: bqplot draws this
+                # fill as part of the line, so the two fade together.
+                stroke_width=0,
+                display_legend=False,
+            )
+        self.scatter_band = band
+        if band is None and old is None:
+            return
+        others = [m for m in self.figure.marks if m is not old]
+        self.figure.marks = ([] if band is None else [band]) + others
+        if old is not None:
+            old.close()
 
     def _file_of(self, path):
         """The name of a file beside the photometry file, safe to show as HTML."""
