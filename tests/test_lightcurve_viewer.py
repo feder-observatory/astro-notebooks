@@ -3197,7 +3197,7 @@ def test_fit_toggle_takes_the_mouse_from_pan_zoom_and_says_what_to_do():
     has no fit controls.
     """
     viewer = LightCurveViewer(make_peak_table())
-    assert list(viewer.fit_row.children) == [viewer.fit_toggle, viewer.fit_kind, viewer.fit_degree]
+    assert list(viewer.fit_row.children)[:3] == [viewer.fit_toggle, viewer.fit_kind, viewer.fit_degree]
     viewer.pan_zoom.value = True
     viewer.fit_toggle.value = True
     assert viewer.pan_zoom.value is False
@@ -3392,3 +3392,163 @@ def test_a_range_with_no_turning_point_says_to_pick_another():
     viewer.fit_kind.value = "Minimum"
     assert viewer.fit_result is None
     assert "No minimum found" in fit_text(viewer)
+
+
+# The file the times fitted on the night of `make_peak_table` are saved in,
+# when the photometry file is photometry.ecsv.
+TIMES_FILE = "photometry-2023-02-25-fitted-times.ecsv"
+
+
+def fitted_viewer(photometry):
+    """
+    A viewer of the photometry file at ``photometry`` (read as a plain
+    table), or of a table, with the peak of star 1 of `make_peak_table`
+    fitted over images 4 to 20.
+    """
+    from unittest import mock
+
+    with mock.patch("stellarphot.PhotometryData.read", QTable.read):
+        viewer = LightCurveViewer(photometry)
+    viewer.stars.value = (1,)
+    viewer.fit_toggle.value = True
+    x = scatters(viewer)[0].x
+    drag(viewer, x[4] - 0.001, x[20] + 0.001)
+    return viewer
+
+
+def time_text(viewer):
+    """What the viewer says about the last saved time, without the HTML around it."""
+    return re.sub("<[^>]*>", "", viewer.time_status.value)
+
+
+@pytest.fixture
+def peak_file(tmp_path):
+    """
+    The path of a photometry file holding `make_peak_table`, with the names
+    of the image files and the position of each star added.
+    """
+    table = make_peak_table()
+    table["file"] = [f"image-{k % 25}.fits" for k in range(50)]
+    table["ra"] = np.repeat([150.0, 151.0], 25) * u.deg
+    table["dec"] = np.repeat([40.0, 41.0], 25) * u.deg
+    path = tmp_path / "photometry.ecsv"
+    table.write(path)
+    return path
+
+
+def test_save_time_writes_one_row_per_label(peak_file):
+    """
+    **Save time** is off until there is a fit. Saving writes the fit, as it
+    is in ``fit_result``, to a file of the night beside the photometry file,
+    with units, a note that the time is in TDB, the excluded image in the
+    range named, and who saved it. Changing the curve hides the note, since
+    the fit it was about is gone. Saving again with the same label replaces
+    the row; another label adds one.
+    """
+    viewer = LightCurveViewer(make_peak_table())
+    assert viewer.save_time.disabled
+    viewer = fitted_viewer(peak_file)
+    x, y = scatters(viewer)[0].x, scatters(viewer)[0].y
+    click(viewer, x[10], y[10])
+    viewer.exclude_point.click()
+    assert not viewer.save_time.disabled
+    viewer.time_label.value = "primary"
+    viewer.save_time.click()
+    assert time_text(viewer) == f"Saved in {TIMES_FILE}"
+    path = peak_file.with_name(TIMES_FILE)
+    saved = Table.read(path, format="ascii.ecsv")
+    result = viewer.fit_result
+    assert len(saved) == 1
+    row = saved[0]
+    assert (row["star_id"], row["passband"], row["night"]) == (1, "V", "2023-02-25")
+    assert (row["ra"], row["dec"]) == (150.0, 40.0)
+    assert (row["kind"], row["label"], row["degree"]) == ("Maximum", "primary", 2)
+    assert (row["bjd"], row["bjd_error"]) == (result["bjd"], result["bjd_error"])
+    assert (row["quantity"], row["value"]) == (result["quantity"], result["value"])
+    assert (row["start"], row["end"]) == (result["start"], result["end"])
+    assert (row["n_images"], row["n_excluded"], row["excluded_files"]) == (16, 1, "image-10.fits")
+    assert (row["photometry_file"], row["saved_by"]) == ("photometry.ecsv", user_name())
+    assert saved["bjd"].unit == u.day and saved["bjd_error"].unit == u.day
+    assert saved["start"].unit == u.day and saved["end"].unit == u.day
+    assert saved["ra"].unit == u.deg and "TDB" in saved["bjd"].description
+    assert saved["bjd"].description.startswith("Fitted time")
+
+    viewer.fit_degree.value = 3
+    assert viewer.time_status.layout.visibility == "hidden"
+    viewer.save_time.click()
+    assert time_text(viewer) == f"Saved in {TIMES_FILE}, in place of the earlier one"
+    assert list(Table.read(path, format="ascii.ecsv")["degree"]) == [3]
+    viewer.time_label.value = "secondary"
+    viewer.save_time.click()
+    assert list(Table.read(path, format="ascii.ecsv")["label"]) == ["primary", "secondary"]
+
+
+def test_fitted_times_of_different_nights_stack(peak_file, tmp_path):
+    """
+    The times saved from two nights' photometry, one with a label and an
+    excluded image and one with neither and no positions, stack into one
+    table with `astropy.table.vstack` and no warning.
+    """
+    from astropy.table import vstack
+
+    first = fitted_viewer(peak_file)
+    first.time_label.value = "primary"
+    click(first, scatters(first)[0].x[10], scatters(first)[0].y[10])
+    first.exclude_point.click()
+    first.save_time.click()
+    other = make_peak_table()
+    other["bjd"] = other["bjd"] + 3
+    (tmp_path / "other").mkdir()
+    other_path = tmp_path / "other" / "photometry.ecsv"
+    other.write(other_path)
+    fitted_viewer(other_path).save_time.click()
+    tables = [
+        Table.read(peak_file.with_name(TIMES_FILE), format="ascii.ecsv"),
+        Table.read(other_path.with_name("photometry-2023-02-28-fitted-times.ecsv"), format="ascii.ecsv"),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        stacked = vstack(tables)
+    assert list(stacked["night"]) == ["2023-02-25", "2023-02-28"]
+    assert list(stacked["label"].filled("")) == ["primary", ""]
+    assert np.isnan(stacked["ra"][1])
+
+
+def test_a_time_that_cannot_be_saved_is_not(peak_file):
+    """
+    A viewer given a table says so and writes nothing; a damaged file of
+    fitted times is not written over, and the note says why; and a fit of a
+    night that cannot be told cannot be saved.
+    """
+    viewer = fitted_viewer(make_peak_table())
+    viewer.save_time.click()
+    assert time_text(viewer) == "Not saved: the viewer was given a table, not a file"
+    path = peak_file.with_name(TIMES_FILE)
+    path.write_text("not a table at all <b>")
+    viewer = fitted_viewer(peak_file)
+    viewer.save_time.click()
+    assert time_text(viewer).startswith(f"Not saved in {TIMES_FILE}: ")
+    assert path.read_text() == "not a table at all <b>"
+    no_night = make_peak_table()
+    no_night["night"] = np.nan
+    viewer = fitted_viewer(no_night)
+    assert viewer.fit_result is not None and viewer.save_time.disabled
+
+
+def test_labels_match_however_they_are_typed(peak_file):
+    """
+    Saving twice with no label leaves one row, said to be in place of the
+    earlier one (an empty label is read back from the file as missing), and
+    a label typed with spaces round it is the same label as without them.
+    """
+    viewer = fitted_viewer(peak_file)
+    path = peak_file.with_name(TIMES_FILE)
+    viewer.save_time.click()
+    viewer.save_time.click()
+    assert time_text(viewer) == f"Saved in {TIMES_FILE}, in place of the earlier one"
+    viewer.time_label.value = "primary"
+    viewer.save_time.click()
+    viewer.time_label.value = " primary "
+    viewer.save_time.click()
+    assert time_text(viewer) == f"Saved in {TIMES_FILE}, in place of the earlier one"
+    assert list(Table.read(path, format="ascii.ecsv")["label"].filled("")) == ["", "primary"]
