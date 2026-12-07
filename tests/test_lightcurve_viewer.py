@@ -1,6 +1,7 @@
 import itertools
 import re
 import warnings
+from pathlib import Path
 
 import astropy.units as u
 import numpy as np
@@ -20,9 +21,18 @@ from astro_notebooks.lightcurve_viewer import (
     MARKERS,
     PLOT_MARGIN,
     PLOT_MARGIN_TOP_WITH_UTC,
+    EXCLUSION_COLUMNS,
+    MEASUREMENT_COLUMNS,
     LightCurveViewer,
     available_quantities,
     bin_points,
+    measurement_text,
+    measurements_file_name,
+    night_measurement,
+    rows_of_table,
+    table_of_rows,
+    user_name,
+    write_table,
     default_stars,
     night_keys,
     night_label,
@@ -888,6 +898,7 @@ def test_cursor_readout_mouse_interaction(table, source_list):
         viewer.cursor_readout,
         viewer.point_readout,
         viewer.exclude_buttons,
+        viewer.save_row,
         viewer.view_buttons,
     ]
     assert list(viewer.plot.children[1].children) == [viewer.readouts, viewer.cutout]
@@ -1030,7 +1041,7 @@ def test_click_nearest_point_in_pixels(table, source_list):
     viewer.x_scale.min, viewer.x_scale.max = 1.0, 2.0
     viewer.y_scale.min, viewer.y_scale.max = 0.0, 0.01
     mark.x, mark.y = np.array([1.5, 1.505]), np.array([0.005, 0.0052])
-    viewer._series = [(mark, "", mark.y, None, None, None)]
+    viewer._series = [(mark, "", mark.y, None, None, None, None, None)]
     # On 500 x 300 pixels: point 0 is 1 pixel right and 6 pixels down;
     # point 1 is 1.5 pixels left and 0 pixels down. Point 0 is nearer
     # in axis units, point 1 on the screen.
@@ -2107,3 +2118,763 @@ def test_excluding_the_first_image_does_not_move_the_bins():
     mags = np.asarray(table["mag_inst"][rows])
     assert after[0] == pytest.approx(mags[1:3].mean())
     assert after[1] == before[1]
+
+
+def test_bin_points_with_no_end_puts_each_night_in_one_bin():
+    """
+    Known answer: a bin of infinite width holds a whole night, however long
+    the night is, and never two nights. Two nights of three points each give
+    two bins, each the mean of its night, with the error of that mean.
+    """
+    bjd = np.array([100.0, 100.2, 100.4, 103.0, 103.1, 103.3])
+    y = np.array([1.0, 2.0, 6.0, 10.0, 20.0, 60.0])
+    err = np.array([0.3, 0.4, 1.2, 0.3, 0.4, 1.2])
+    keys = np.array([7, 7, 7, 9, 9, 9])
+    bx, by, berr, bkeys = bin_points(bjd, bjd, y, err, keys, np.inf)
+    np.testing.assert_allclose(bx, [100.2, 309.4 / 3])
+    np.testing.assert_allclose(by, [3.0, 30.0])
+    # sqrt(0.09 + 0.16 + 1.44) / 3 = 1.3 / 3
+    np.testing.assert_allclose(berr, [1.3 / 3, 1.3 / 3])
+    assert list(bkeys) == [7, 9]
+
+
+def test_one_point_per_night_box_averages_each_night():
+    """
+    Ticking "One point per night" plots one point for each night of each
+    star, the mean of that night, whatever the bin width says; the width box
+    is greyed out while it is ticked, and comes back when it is not.
+    """
+    table = make_two_night_table()
+    viewer = LightCurveViewer(table)
+    viewer.stars.value = (1,)
+    viewer.bin_minutes.value = 20
+    viewer.whole_night.value = True
+    assert viewer.bin_minutes.disabled
+    night_marks = [m for m in scatters(viewer) if m.display_legend]
+    # All nights are on the plot, so each night is a mark of its own.
+    assert [len(m.y) for m in night_marks] == [1, 1]
+    # Each night's magnitudes are 15.0, 15.1, ..., 15.5.
+    assert [m.y[0] for m in night_marks] == pytest.approx([15.25, 15.25])
+    viewer.whole_night.value = False
+    assert not viewer.bin_minutes.disabled
+    assert sum(len(m.y) for m in scatters(viewer) if m.display_legend) > 2
+
+
+def test_no_night_box_or_save_button_without_times(table):
+    """
+    A night is a bin of time, so a table with no bjd column has neither the
+    "One point per night" box nor the button that saves a night.
+    """
+    table.remove_column("bjd")
+    viewer = LightCurveViewer(table)
+    assert viewer.whole_night not in viewer.controls.children
+    assert viewer.save_row.layout.display == "none"
+    with_times = LightCurveViewer(make_table())
+    assert with_times.whole_night in with_times.controls.children
+    assert with_times.save_row.layout.display != "none"
+
+
+def make_measurement_table():
+    """
+    Two stars in V and R on one night, four images each, with every quantity
+    that can be saved, image file names and positions.
+
+    Star 1 in V is the one the tests measure: its calibrated magnitudes are
+    12.0, 12.1, 12.5 and 13.0 with errors 0.03, 0.04, 0.12 and 0.05, its
+    instrumental magnitudes three more than those, and its relative fluxes
+    3.0, 3.1, 3.5 and 9.0. The other star and passband have other values, so
+    a mix-up shows. The fourth image is the one the tests leave out.
+    """
+    rows = []
+    for passband, band_shift in (("V", 0.0), ("R", 1.0)):
+        for star in (1, 2):
+            shift = band_shift + (star - 1) * 0.5
+            for k in range(4):
+                rows.append(
+                    (
+                        star,
+                        passband,
+                        2460001.4 + k * 0.01 + band_shift * 0.001,
+                        (12.0, 12.1, 12.5, 13.0)[k] + shift,
+                        (0.03, 0.04, 0.12, 0.05)[k],
+                        (15.0, 15.1, 15.5, 16.0)[k] + shift,
+                        0.01,
+                        (3.0, 3.1, 3.5, 9.0)[k] + shift,
+                        0.02,
+                        f"image-{passband}-{k}.fits",
+                        150.0 + star,
+                        40.0 + star,
+                    )
+                )
+    table = QTable(
+        rows=rows,
+        names=[
+            "star_id", "passband", "bjd", "mag_cal", "mag_cal_error", "mag_inst", "mag_error",
+            "relative_flux", "relative_flux_error", "file", "ra", "dec",
+        ],
+    )
+    table["ra"].unit = u.deg
+    table["dec"].unit = u.deg
+    return table
+
+
+# The night of `make_measurement_table`, and the name of the file its saved
+# measurements go in when the photometry file is photometry.ecsv.
+NIGHT = "2023-02-25"
+NIGHT_FILE = f"photometry-{NIGHT}-night-measurements.ecsv"
+
+
+def night_viewer(photometry, source_list=None, quantity="Calibrated magnitude"):
+    """
+    A viewer of star 1 in V with "One point per night" ticked.
+
+    ``photometry`` is a table or the path of a photometry file; a file is
+    read as a plain table.
+    """
+    if isinstance(photometry, Table):
+        viewer = LightCurveViewer(photometry, source_list)
+    else:
+        from unittest import mock
+
+        with mock.patch("stellarphot.PhotometryData.read", QTable.read):
+            viewer = LightCurveViewer(photometry, source_list)
+    viewer.passband.value = "V"
+    viewer.stars.value = (1,)
+    viewer.quantity.value = quantity
+    viewer.whole_night.value = True
+    return viewer
+
+
+def night_point(viewer):
+    """The mark of the averaged points on the plot (not the faded single images)."""
+    return [m for m in scatters(viewer) if m.display_legend][0]
+
+
+def click_night(viewer):
+    """Click the point that is the average of the night."""
+    mark = night_point(viewer)
+    click(viewer, mark.x[0], mark.y[0])
+
+
+def exclude_image(viewer, i):
+    """Click single image ``i`` of the star on the plot and exclude it."""
+    faded = scatters(viewer)[0]
+    click(viewer, faded.x[i], faded.y[i])
+    viewer.exclude_point.click()
+
+
+def status_text(viewer):
+    """What the viewer says about the last save, without the HTML around it."""
+    return re.sub("<[^>]*>", "", viewer.save_status.value)
+
+
+@pytest.fixture
+def measurement_file(tmp_path):
+    """The path of a photometry file holding `make_measurement_table`."""
+    path = tmp_path / "photometry.ecsv"
+    make_measurement_table().write(path)
+    return path
+
+
+def test_night_measurement_known_answer():
+    """
+    Known answer for the averages that are saved: of calibrated magnitudes
+    12.0, 12.1 and 12.5 with errors 0.03, 0.04 and 0.12, the mean is 12.2,
+    its error sqrt(0.03^2 + 0.04^2 + 0.12^2) / 3 = 0.13 / 3, and the scatter
+    sqrt((0.2^2 + 0.1^2 + 0.3^2) / 2) = sqrt(0.07). The relative flux is
+    averaged as it is in the file (3.2), not scaled to a median of 1.
+    """
+    table = make_measurement_table()
+    result = night_measurement(table, np.array([0, 1, 2]))
+    assert result["mag_cal"] == pytest.approx(12.2)
+    assert result["mag_cal_error"] == pytest.approx(0.13 / 3)
+    assert result["mag_cal_scatter"] == pytest.approx(np.sqrt(0.07))
+    assert result["mag_cal_n"] == 3
+    assert result["mag_inst"] == pytest.approx(15.2)
+    assert result["mag_inst_error"] == pytest.approx(0.01 / np.sqrt(3))
+    assert result["relative_flux"] == pytest.approx(3.2)
+    assert result["relative_flux_scatter"] == pytest.approx(np.sqrt(0.07))
+    assert result["relative_flux_n"] == 3
+
+
+def test_night_measurement_with_values_missing():
+    """
+    An image with no value of a quantity is left out of that quantity alone,
+    and counted out of its n; one image is a mean with no scatter; a missing
+    error makes the error of the mean NaN, as it does for a plotted bin; and
+    a quantity the table does not have at all is NaN with an n of 0.
+    """
+    table = make_measurement_table()
+    table["mag_cal"][1] = np.nan
+    table["mag_error"][2] = np.nan
+    table.remove_columns(["relative_flux", "relative_flux_error"])
+    result = night_measurement(table, np.array([0, 1, 2]))
+    assert result["mag_cal"] == pytest.approx(12.25)
+    assert result["mag_cal_error"] == pytest.approx(np.hypot(0.03, 0.12) / 2)
+    assert result["mag_cal_n"] == 2
+    assert result["mag_inst_n"] == 3
+    assert np.isnan(result["mag_inst_error"])
+    assert np.isnan(result["relative_flux"]) and result["relative_flux_n"] == 0
+    one = night_measurement(table, np.array([0]))
+    assert one["mag_cal"] == pytest.approx(12.0)
+    assert one["mag_cal_error"] == pytest.approx(0.03)
+    assert np.isnan(one["mag_cal_scatter"])
+
+
+def test_save_button_is_only_for_the_point_of_a_night():
+    """
+    The save button is off until the point of a whole night is clicked: a
+    single image does not switch it on, nor does a bin of a few minutes, and
+    it goes off again when the plot is redrawn and the point is no longer
+    selected.
+    """
+    viewer = night_viewer(make_measurement_table())
+    assert viewer.save_measurement.disabled
+    faded = scatters(viewer)[0]
+    click(viewer, faded.x[0], faded.y[0])
+    assert viewer.save_measurement.disabled
+    click_night(viewer)
+    assert not viewer.save_measurement.disabled
+    viewer.error_bars.value = False
+    assert viewer.save_measurement.disabled
+    viewer.whole_night.value = False
+    viewer.bin_minutes.value = 20
+    click_night(viewer)
+    assert viewer.save_measurement.disabled
+    viewer.save_measurement.click()
+    assert viewer.measurements == []
+
+
+def test_saved_measurement_is_what_the_plot_shows():
+    """
+    The calibrated magnitude and error that are saved are the ones read off
+    the plot by clicking the point of the night (12.2 +- 0.0433 once the
+    fourth image is excluded), and the row says which star, passband, night
+    and position they are of, how many images went in, and which image file
+    was left out.
+    """
+    source_list = Table({"star_id": [1, 2], "marker name": ["Supernova", "check"]})
+    viewer = night_viewer(make_measurement_table(), source_list)
+    exclude_image(viewer, 3)
+    click_night(viewer)
+    assert "Calibrated magnitude = 12.2000 \u00b1 0.0433" in point_text(viewer)
+    viewer.save_measurement.click()
+    (row,) = viewer.measurements
+    assert row["mag_cal"] == pytest.approx(12.2)
+    assert row["mag_cal_error"] == pytest.approx(0.13 / 3)
+    assert row["mag_cal_scatter"] == pytest.approx(np.sqrt(0.07))
+    assert (row["star_id"], row["star_name"], row["passband"]) == (1, "Supernova", "V")
+    assert row["night"] == NIGHT
+    assert (row["ra"], row["dec"]) == (151.0, 41.0)
+    assert row["bjd"] == pytest.approx(2460001.41)
+    assert (row["n_images"], row["n_excluded"]) == (3, 1)
+    assert row["excluded_files"] == "image-V-3.fits"
+    assert row["mag_cal_n"] == 3
+
+
+def test_saved_measurement_is_not_scaled_or_offset():
+    """
+    Whatever is on the plot, the values saved are those in the file. The
+    plot here shows relative flux scaled to a median of 1, with star 1 moved
+    by the offset slider; the saved relative flux is still the mean of 3.0,
+    3.1, 3.5 and 9.0, and the magnitudes are saved as well. Scaled values
+    would be about 1 in every student's table, and useless once combined.
+    """
+    viewer = night_viewer(make_measurement_table(), quantity="Relative flux")
+    viewer.stars.value = (2, 1)
+    viewer.offset.value = 0.5
+    # Star 1 is the second star plotted, so the second mark with a legend.
+    mark = [m for m in scatters(viewer) if m.display_legend][1]
+    click(viewer, mark.x[0], mark.y[0])
+    viewer.save_measurement.click()
+    (row,) = viewer.measurements
+    assert row["star_id"] == 1
+    assert row["relative_flux"] == pytest.approx(4.65)
+    assert row["mag_cal"] == pytest.approx(12.4)
+    assert row["mag_inst"] == pytest.approx(15.4)
+    assert row["n_images"] == 4 and row["excluded_files"] == ""
+
+
+def test_position_is_saved_in_degrees():
+    """
+    The position saved is in degrees whatever the unit of the column: a
+    right ascension of 10 hours is saved as 150 degrees. A table with no
+    position gives NaN, not an error.
+    """
+    table = make_measurement_table()
+    table["ra"] = np.full(len(table), 10.0) * u.hourangle
+    table.remove_column("dec")
+    viewer = night_viewer(table)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    (row,) = viewer.measurements
+    assert row["ra"] == pytest.approx(150.0)
+    assert np.isnan(row["dec"])
+
+
+def test_saving_a_night_again_replaces_it():
+    """
+    One row per star, passband and night: saving the same night again after
+    excluding an image replaces the earlier row, while another passband
+    adds a row. The rows are kept in order of night, star and passband.
+    """
+    viewer = night_viewer(make_measurement_table())
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert viewer.measurements[0]["n_images"] == 4
+    assert status_text(viewer).startswith("Saved")
+    exclude_image(viewer, 3)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert len(viewer.measurements) == 1
+    assert viewer.measurements[0]["n_images"] == 3
+    assert "in place of the earlier one" in status_text(viewer)
+    viewer.passband.value = "R"
+    viewer.stars.value = (1,)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert [(r["passband"], r["n_images"]) for r in viewer.measurements] == [("R", 4), ("V", 3)]
+
+
+def test_table_viewer_says_measurements_are_not_in_a_file():
+    """
+    A viewer given a table has no folder to write in: the measurement is
+    kept, and listed, and the status says it is not in a file.
+    """
+    viewer = night_viewer(make_measurement_table())
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert len(viewer.measurements) == 1
+    assert "not in a file" in status_text(viewer)
+    assert viewer.saved.layout.display is None
+
+
+def test_measurements_are_written_beside_the_photometry_file(measurement_file):
+    """
+    Saving writes an ECSV file named after the photometry file, beside it,
+    with every column of the table of measurements, their units, and the
+    name of the photometry file and of whoever saved it. Nothing is written
+    until something is saved.
+    """
+    viewer = night_viewer(measurement_file)
+    saved_path = measurement_file.with_name(NIGHT_FILE)
+    assert not saved_path.exists()
+    exclude_image(viewer, 3)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    saved = Table.read(saved_path, format="ascii.ecsv")
+    assert saved.colnames == [name for name, _, _, _ in MEASUREMENT_COLUMNS]
+    assert len(saved) == 1
+    assert saved["mag_cal"][0] == pytest.approx(12.2)
+    assert saved["mag_cal"].unit == u.mag and saved["ra"].unit == u.deg
+    assert saved["bjd"].unit == u.day and "TDB" in saved["bjd"].description
+    assert saved["photometry_file"][0] == "photometry.ecsv"
+    assert saved["excluded_files"][0] == "image-V-3.fits"
+    assert saved["saved_by"][0] == user_name()
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", saved["saved_at"][0])
+    assert status_text(viewer) == f"Saved in {NIGHT_FILE}"
+    assert "each night in a file of its own" in viewer.saved_title.value
+    # No temporary file is left behind.
+    assert not list(measurement_file.parent.glob("*.tmp"))
+
+
+def test_measurements_are_read_back_by_a_new_viewer(measurement_file):
+    """
+    A viewer opened on a photometry file that has saved measurements lists
+    them, with text that was empty still empty (ECSV reads an empty string
+    back as missing), and saving the same night again in the new viewer
+    replaces the row rather than adding one.
+    """
+    first = night_viewer(measurement_file)
+    click_night(first)
+    first.save_measurement.click()
+    second = night_viewer(measurement_file)
+    assert len(second.measurements) == 1
+    row = second.measurements[0]
+    assert row["star_name"] == "" and row["excluded_files"] == ""
+    assert row["mag_cal"] == pytest.approx(12.4)
+    assert second.saved.layout.display is None
+    assert len(second.saved_list.options) == 1
+    click_night(second)
+    second.save_measurement.click()
+    assert len(second.measurements) == 1
+
+
+def test_tables_of_different_nights_stack(measurement_file, tmp_path):
+    """
+    The point of the file: the tables two students save, each from their
+    own night's photometry, stack into one with `astropy.table.vstack`, with
+    no warning about columns that do not match, even when one photometry
+    file lacks a quantity the other has.
+    """
+    from astropy.table import vstack
+
+    first = night_viewer(measurement_file)
+    click_night(first)
+    first.save_measurement.click()
+    other = make_measurement_table()
+    other["bjd"] = other["bjd"] + 3
+    other.remove_columns(["relative_flux", "relative_flux_error"])
+    other_folder = tmp_path / "other"
+    other_folder.mkdir()
+    other_path = other_folder / "photometry.ecsv"
+    other.write(other_path)
+    second = night_viewer(other_path)
+    click_night(second)
+    second.save_measurement.click()
+    # The second photometry file is of a night three days later, so its
+    # table has another name, and both can be gathered into one folder.
+    names = [NIGHT_FILE, "photometry-2023-02-28-night-measurements.ecsv"]
+    tables = [
+        Table.read(path.with_name(name), format="ascii.ecsv")
+        for path, name in zip((measurement_file, other_path), names)
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        stacked = vstack(tables)
+    assert len(stacked) == 2
+    assert stacked["night"][0] != stacked["night"][1]
+    assert list(stacked["mag_cal"]) == pytest.approx([12.4, 12.4])
+    assert np.isnan(stacked["relative_flux"][1])
+
+
+def test_remove_measurement(measurement_file):
+    """
+    "Remove measurement" takes the row picked in the list out of the saved
+    measurements and out of the file; with none left the list is hidden,
+    and the file is a table with no rows.
+    """
+    viewer = night_viewer(measurement_file)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    viewer.passband.value = "R"
+    viewer.stars.value = (1,)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    saved_path = measurement_file.with_name(NIGHT_FILE)
+    viewer.saved_list.value = (1, "V", viewer.measurements[0]["night"])
+    viewer.remove_measurement.click()
+    assert [row["passband"] for row in viewer.measurements] == ["R"]
+    assert list(Table.read(saved_path, format="ascii.ecsv")["passband"]) == ["R"]
+    assert status_text(viewer) == f"Removed from {NIGHT_FILE}"
+    viewer.remove_measurement.click()
+    assert viewer.measurements == []
+    assert viewer.saved.layout.display == "none"
+    assert len(Table.read(saved_path, format="ascii.ecsv")) == 0
+
+
+def test_measurement_file_that_cannot_be_read_is_left_alone(measurement_file):
+    """
+    If the file of saved measurements is damaged, the viewer still opens,
+    says the file could not be read, and does not save over it: whatever is
+    in it may be all there is of somebody's work.
+    """
+    saved_path = measurement_file.with_name(NIGHT_FILE)
+    saved_path.write_text("not a table at all <b>")
+    viewer = night_viewer(measurement_file)
+    assert f"Could not read {NIGHT_FILE}" in status_text(viewer)
+    # Other messages can take the place of this one; a click on the button
+    # that cannot save says again why it cannot.
+    viewer.save_status.value = ""
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert f"Could not read {NIGHT_FILE}" in status_text(viewer)
+    assert viewer.measurements == []
+    assert saved_path.read_text() == "not a table at all <b>"
+
+
+def test_failure_to_write_measurements_is_said_not_raised(measurement_file, monkeypatch):
+    """
+    When the file cannot be written (a full or read-only disk), the click
+    does not raise, the status says why, and the list is not changed to show
+    a measurement that was never saved.
+    """
+    viewer = night_viewer(measurement_file)
+
+    def fail(table, path):
+        raise OSError("disk is full")
+
+    monkeypatch.setattr("astro_notebooks.lightcurve_viewer.write_table", fail)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert viewer.measurements == []
+    assert f"Could not write {NIGHT_FILE}: disk is full" in status_text(viewer)
+    exclude_image(viewer, 0)
+    assert "Could not write photometry-excluded-points.ecsv: disk is full" in status_text(viewer)
+    # The point is left out all the same, for as long as the viewer lasts.
+    assert len(viewer.excluded_rows) == 1
+
+
+def test_excluded_points_are_remembered(measurement_file):
+    """
+    Excluding a point writes it, by star and image file, to a file beside
+    the photometry file; a new viewer of the same photometry file starts
+    with the same point left out, and says so. "Include all points" empties
+    the file, so the next viewer starts with none left out.
+    """
+    viewer = night_viewer(measurement_file)
+    exclude_image(viewer, 3)
+    excluded_path = measurement_file.with_name("photometry-excluded-points.ecsv")
+    saved = Table.read(excluded_path, format="ascii.ecsv")
+    assert saved.colnames == [name for name, _, _, _ in EXCLUSION_COLUMNS]
+    assert [(r["star_id"], r["file"], r["passband"]) for r in saved] == [(1, "image-V-3.fits", "V")]
+    second = night_viewer(measurement_file)
+    assert second.excluded_rows == viewer.excluded_rows
+    assert not second.include_all.disabled
+    assert len(crosses(second)) == 1
+    assert "1 excluded point read from photometry-excluded-points.ecsv" in re.sub(
+        "<[^>]*>", "", second.save_status.value
+    )
+    click_night(second)
+    second.save_measurement.click()
+    assert second.measurements[0]["n_excluded"] == 1
+    second.include_all.click()
+    assert len(Table.read(excluded_path, format="ascii.ecsv")) == 0
+    assert night_viewer(measurement_file).excluded_rows == set()
+
+
+def test_excluded_points_are_found_by_star_and_file(measurement_file):
+    """
+    The file of excluded points names each point by star and image file,
+    not by its row in the photometry table, so it still fits after the
+    photometry has been run again: here the rows of the table are reversed
+    and one named image is no longer in it. The point that is still there is
+    left out; the one that is not is passed over.
+    """
+    viewer = night_viewer(measurement_file)
+    exclude_image(viewer, 3)
+    exclude_image(viewer, 0)
+    table = make_measurement_table()
+    table = table[table["file"] != "image-V-0.fits"][::-1]
+    table.write(measurement_file, overwrite=True)
+    second = night_viewer(measurement_file)
+    (row,) = second.excluded_rows
+    assert (table["star_id"][row], table["file"][row]) == (1, "image-V-3.fits")
+
+
+def test_excluded_points_file_that_cannot_be_read_is_left_alone(measurement_file):
+    """
+    A damaged file of excluded points does not stop the viewer opening; it
+    says so, starts with nothing left out, and does not write over the file
+    when a point is excluded.
+    """
+    excluded_path = measurement_file.with_name("photometry-excluded-points.ecsv")
+    excluded_path.write_text("garbage")
+    viewer = night_viewer(measurement_file)
+    assert "Could not read photometry-excluded-points.ecsv" in status_text(viewer)
+    assert viewer.excluded_rows == set()
+    exclude_image(viewer, 3)
+    assert len(viewer.excluded_rows) == 1
+    assert excluded_path.read_text() == "garbage"
+
+
+def test_table_viewer_writes_no_exclusion_file(tmp_path, monkeypatch):
+    """
+    A viewer given a table, not a file, has nowhere to remember excluded
+    points, and writes nothing, in the working folder or anywhere else.
+    """
+    monkeypatch.chdir(tmp_path)
+    viewer = night_viewer(make_measurement_table())
+    exclude_image(viewer, 3)
+    assert len(viewer.excluded_rows) == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_table_keeps_the_old_file_when_it_fails(tmp_path, monkeypatch):
+    """
+    A table is written to a temporary file and renamed into place. If that
+    fails, the file that was there is untouched and the temporary file is
+    gone; the error is passed on.
+    """
+    path = tmp_path / "saved.ecsv"
+    write_table(Table({"a": [1, 2]}), path)
+    assert list(Table.read(path, format="ascii.ecsv")["a"]) == [1, 2]
+
+    def fail(source, destination):
+        raise OSError("no room")
+
+    monkeypatch.setattr("os.replace", fail)
+    with pytest.raises(OSError, match="no room"):
+        write_table(Table({"a": [3]}), path)
+    monkeypatch.undo()
+    assert list(Table.read(path, format="ascii.ecsv")["a"]) == [1, 2]
+    assert [p.name for p in tmp_path.iterdir()] == ["saved.ecsv"]
+
+
+def test_rows_round_trip_through_a_table(tmp_path):
+    """
+    Rows written as a table and read back are the rows that went in: empty
+    text stays empty, NaN stays NaN, and a column missing from an older file
+    is filled in with an empty value rather than raising.
+    """
+    viewer = night_viewer(make_measurement_table())
+    click_night(viewer)
+    viewer.save_measurement.click()
+    row = viewer.measurements[0]
+    row["ra"] = np.nan
+    path = tmp_path / "rows.ecsv"
+    write_table(table_of_rows([row], MEASUREMENT_COLUMNS), path)
+    (back,) = rows_of_table(Table.read(path, format="ascii.ecsv"), MEASUREMENT_COLUMNS)
+    assert np.isnan(back.pop("ra")) and np.isnan(row.pop("ra"))
+    assert back == row
+    assert all(type(back[name]) is dtype for name, dtype, _, _ in MEASUREMENT_COLUMNS if name != "ra")
+    older = table_of_rows([row | {"ra": 1.0}], MEASUREMENT_COLUMNS)
+    older.remove_columns(["saved_by", "mag_cal_n", "dec"])
+    (filled,) = rows_of_table(older, MEASUREMENT_COLUMNS)
+    assert filled["saved_by"] == "" and filled["mag_cal_n"] == 0 and np.isnan(filled["dec"])
+    assert len(table_of_rows([], MEASUREMENT_COLUMNS).colnames) == len(MEASUREMENT_COLUMNS)
+
+
+def test_measurement_text():
+    """
+    The line that lists a saved measurement names the star, passband and
+    night, gives the calibrated magnitude with its error and scatter, and
+    counts the images; with no calibrated magnitude it gives the
+    instrumental one instead.
+    """
+    viewer = night_viewer(
+        make_measurement_table(), Table({"star_id": [1], "marker name": ["Supernova"]})
+    )
+    exclude_image(viewer, 3)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    row = viewer.measurements[0]
+    assert measurement_text(row) == (
+        f"Star 1 Supernova \u00b7 V \u00b7 {row['night']} \u00b7 "
+        "calibrated magnitude 12.2000 \u00b1 0.0433 (scatter 0.2646) \u00b7 3 images, 1 excluded"
+    )
+    assert viewer.saved_list.options[0][0] == measurement_text(row)
+    row = dict(row, star_name="", mag_cal_n=0, n_images=1, mag_inst_scatter=np.nan)
+    assert measurement_text(row) == (
+        f"Star 1 \u00b7 V \u00b7 {row['night']} \u00b7 "
+        "instrumental magnitude 15.2000 \u00b1 0.0058 \u00b7 1 image, 1 excluded"
+    )
+
+
+def test_user_name_is_the_hub_user(monkeypatch):
+    """
+    On a JupyterHub the name saved with a measurement is the hub user, which
+    is what tells students apart; off a hub it is the login name.
+    """
+    monkeypatch.setenv("JUPYTERHUB_USER", "a-student")
+    assert user_name() == "a-student"
+    monkeypatch.delenv("JUPYTERHUB_USER")
+    import getpass
+
+    assert user_name() == getpass.getuser()
+
+
+def test_save_status_goes_when_the_plot_changes(measurement_file):
+    """
+    "Saved" is about the plot as it was when the button was clicked. Once an
+    image is excluded, or anything else redraws the plot, the saved row may
+    no longer match, so the word is hidden rather than left to mislead. The
+    note that excluded points were read from a file, made as the viewer
+    opens, is still showing once the viewer has been drawn.
+    """
+    viewer = night_viewer(measurement_file)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert viewer.save_status.layout.visibility == "visible"
+    exclude_image(viewer, 3)
+    assert viewer.save_status.layout.visibility == "hidden"
+    from unittest import mock
+
+    with mock.patch("stellarphot.PhotometryData.read", QTable.read):
+        fresh = LightCurveViewer(measurement_file)
+    assert fresh.save_status.layout.visibility == "visible"
+    assert "1 excluded point read" in status_text(fresh)
+
+
+def test_measurements_file_name():
+    """
+    The file of saved measurements is named after the photometry file and
+    the night, so that the tables students save from photometry files that
+    all have the same name can be gathered into one folder without one
+    overwriting another. A measurement with no night still has a file.
+    """
+    assert (
+        measurements_file_name("photometry-transformed.ecsv", "2026-11-13")
+        == "photometry-transformed-2026-11-13-night-measurements.ecsv"
+    )
+    assert (
+        measurements_file_name("photometry-transformed.ecsv", "")
+        == "photometry-transformed-no-date-night-measurements.ecsv"
+    )
+
+
+def make_two_night_measurement_file(folder):
+    """
+    Write a photometry file of two nights, `make_measurement_table` and the
+    same three days later, as photometry.ecsv in ``folder``; return its path.
+    """
+    from astropy.table import vstack
+
+    first = make_measurement_table()
+    second = make_measurement_table()
+    second["bjd"] = second["bjd"] + 3
+    second["file"] = [name.replace("image", "later") for name in second["file"]]
+    path = folder / "photometry.ecsv"
+    vstack([first, second]).write(path)
+    return path
+
+
+def test_each_night_has_a_file_of_its_own(tmp_path, monkeypatch):
+    """
+    A photometry file of two nights gives two files of measurements, one
+    per night, each holding only its own night. Saving or removing a
+    measurement of one night writes that night's file and no other, and a
+    new viewer reads the measurements of both nights back.
+    """
+    import astro_notebooks.lightcurve_viewer as module
+
+    path = make_two_night_measurement_file(tmp_path)
+    written = []
+    real_write = module.write_table
+
+    def recording_write(table, where):
+        written.append(Path(where).name)
+        real_write(table, where)
+
+    monkeypatch.setattr(module, "write_table", recording_write)
+    viewer = night_viewer(path)
+    later_file = "photometry-2023-02-28-night-measurements.ecsv"
+    # Every night is on the plot, so each night is a mark of its own.
+    for mark in [m for m in scatters(viewer) if m.display_legend]:
+        click(viewer, mark.x[0], mark.y[0])
+        viewer.save_measurement.click()
+    assert written == [NIGHT_FILE, later_file]
+    for name, night in ((NIGHT_FILE, NIGHT), (later_file, "2023-02-28")):
+        assert list(Table.read(tmp_path / name, format="ascii.ecsv")["night"]) == [night]
+    second = night_viewer(path)
+    assert [row["night"] for row in second.measurements] == [NIGHT, "2023-02-28"]
+    written.clear()
+    second.saved_list.value = (1, "V", "2023-02-28")
+    second.remove_measurement.click()
+    assert written == [later_file]
+    assert [row["night"] for row in second.measurements] == [NIGHT]
+    assert len(Table.read(tmp_path / NIGHT_FILE, format="ascii.ecsv")) == 1
+
+
+def test_measurements_of_another_photometry_file_are_not_read(measurement_file):
+    """
+    Only the files named after this photometry file are read. One named
+    after another photometry file in the same folder, even one whose name
+    starts the same way, is not this viewer's: its rows are not listed, and
+    if it is damaged that does not stop this viewer saving.
+    """
+    other = night_viewer(make_measurement_table())
+    click_night(other)
+    other.save_measurement.click()
+    folder = measurement_file.parent
+    write_table(
+        table_of_rows(other.measurements, MEASUREMENT_COLUMNS),
+        folder / f"photometry-transformed-{NIGHT}-night-measurements.ecsv",
+    )
+    (folder / f"photometry-b-{NIGHT}-night-measurements.ecsv").write_text("garbage")
+    viewer = night_viewer(measurement_file)
+    assert viewer.measurements == []
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert len(viewer.measurements) == 1
+    assert (folder / NIGHT_FILE).is_file()

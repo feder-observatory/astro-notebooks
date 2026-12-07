@@ -1,14 +1,18 @@
+import getpass
 import html
 import io
+import os
 import re
+import secrets
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 import ipywidgets as ipw
 import numpy as np
 import astropy.units as u
 from astropy.io import fits
-from astropy.table import Table
+from astropy.table import Column, Table
 from astropy.visualization import SqrtStretch
 from astropy.time import Time
 from bqplot import Axis, Figure, LinearScale, Lines, PanZoom, Scatter
@@ -154,6 +158,116 @@ QUANTITIES = {
     "Differential magnitude": (None, "relative_flux_error", True),
     "Calibrated magnitude": ("mag_cal", "mag_cal_error", True),
 }
+
+# What a saved measurement of a night averages: name in the saved table ->
+# (value column, error column) of the photometry table. These are the values
+# as they are in the file, never the ones scaled star by star for plotting:
+# a scaled value says nothing once tables of different nights are combined.
+MEASURED_QUANTITIES = {
+    "mag_cal": ("mag_cal", "mag_cal_error"),
+    "mag_inst": ("mag_inst", "mag_error"),
+    "relative_flux": ("relative_flux", "relative_flux_error"),
+}
+
+# What each measured quantity is called in the list of saved measurements.
+MEASURED_LABELS = {
+    "mag_cal": "calibrated magnitude",
+    "mag_inst": "instrumental magnitude",
+    "relative_flux": "relative flux",
+}
+
+# Added to the name of the photometry file, less its ending, to name the files
+# written beside it: the saved measurements (which have the date of the night
+# in their name as well, see `measurements_file_name`), and the points left
+# out of the averages.
+MEASUREMENTS_SUFFIX = "-night-measurements.ecsv"
+EXCLUSIONS_SUFFIX = "-excluded-points.ecsv"
+
+# What the name of a file of saved measurements has in the place of the date,
+# for measurements of images whose night cannot be told.
+NO_DATE = "no-date"
+
+# Between the names of the excluded image files of a saved measurement, which
+# are all in one column.
+FILE_SEPARATOR = "; "
+
+
+def _measurement_columns():
+    """
+    The columns of the table of saved measurements.
+
+    Returns
+    -------
+    list of tuple
+        ``(name, dtype, unit, description)`` of each column, in order. The
+        columns are the same whatever the photometry file has in it, so that
+        the tables of different nights can be stacked.
+    """
+    columns = [
+        ("star_id", int, None, "Id of the star in the source list"),
+        ("star_name", str, None, "Marker name of the star in the source list"),
+        ("ra", float, u.deg, "Right ascension of the star in the first image used"),
+        ("dec", float, u.deg, "Declination of the star in the first image used"),
+        ("passband", str, None, "Passband, as named in the photometry file"),
+        ("night", str, None, "Date of the evening the night began"),
+        (
+            "bjd",
+            float,
+            u.day,
+            "Mean of the bjd column of the photometry file over the images used "
+            "(stellarphot writes it as a Barycentric Julian Date in TDB)",
+        ),
+    ]
+    for name, (value_col, _) in MEASURED_QUANTITIES.items():
+        unit = None if name == "relative_flux" else u.mag
+        columns += [
+            (name, float, unit, f"Mean of {value_col} over the images used that have one"),
+            (
+                f"{name}_error",
+                float,
+                unit,
+                "Error of that mean: the errors of the images added in quadrature, "
+                "divided by their number",
+            ),
+            (
+                f"{name}_scatter",
+                float,
+                unit,
+                f"Standard deviation of {value_col} among those images",
+            ),
+            (f"{name}_n", int, None, f"Number of images used that have a {value_col}"),
+        ]
+    columns += [
+        ("n_images", int, None, "Number of images of the star that night that were not excluded"),
+        ("n_excluded", int, None, "Number of images of the star that night that were excluded"),
+        ("excluded_files", str, None, "Names of the excluded image files"),
+        ("photometry_file", str, None, "Name of the photometry file the images are from"),
+        ("saved_by", str, None, "User name of whoever saved the measurement"),
+        ("saved_at", str, None, "When the measurement was saved (UTC)"),
+    ]
+    return columns
+
+
+MEASUREMENT_COLUMNS = _measurement_columns()
+
+# Columns that tell one saved measurement from another: saving the same star,
+# passband and night again replaces the earlier measurement.
+MEASUREMENT_KEY = ("star_id", "passband", "night")
+
+# Columns of the file of points left out of the averages. A point is found
+# again by its star and image file; the rest say which point it is to a reader.
+EXCLUSION_COLUMNS = [
+    ("star_id", int, None, "Id of the star in the source list"),
+    ("file", str, None, "Name of the image file"),
+    ("passband", str, None, "Passband, as named in the photometry file"),
+    ("night", str, None, "Date of the evening the night began"),
+    ("bjd", float, u.day, "The bjd column of the photometry file for the image"),
+]
+
+# Tooltip of the button that saves a measurement, when it can be clicked and
+# when it cannot.
+SAVE_TOOLTIP_ON = "Save the average of the night whose point you clicked"
+SAVE_TOOLTIP_OFF = 'Tick "One point per night", then click the point of a night, to save it'
 
 # Column that has to be present for each quantity to be shown.
 _REQUIRED_COLUMN = {
@@ -522,7 +636,8 @@ def bin_points(bjd, x, y, err, keys, bin_minutes, night_starts=None):
         The night of each point (see `night_keys`); a bin never mixes nights.
     bin_minutes : float
         Width of a bin in minutes. Zero or less means no binning, and the
-        points are given back as they are.
+        points are given back as they are. Infinity puts each whole night in
+        one bin.
     night_starts : dict, optional
         The time, in days, the bins of each night start at, by night key.
         For a night not in it, the first time of the night in ``bjd``. The
@@ -570,6 +685,250 @@ def bin_points(bjd, x, y, err, keys, bin_minutes, night_starts=None):
         if err is not None:
             out_err[n] = np.sqrt(np.sum(err[members] ** 2)) / members.sum()
     return out_x, out_y, out_err, out_keys
+
+
+def night_measurement(table, rows):
+    """
+    Average each measured quantity over some rows of a photometry table.
+
+    Parameters
+    ----------
+    table : `astropy.table.Table`
+        Photometry table.
+    rows : numpy.ndarray
+        The rows to average, as indices: the images of one star, in one
+        passband, on one night, that are not left out.
+
+    Returns
+    -------
+    dict
+        For each ``name`` in `MEASURED_QUANTITIES`: ``name``, the mean of the
+        rows that have a value; ``name_error``, the error of that mean, the
+        errors of those rows added in quadrature and divided by their number
+        (NaN if any of them has no error, or the table has no error column);
+        ``name_scatter``, their standard deviation (NaN for fewer than two);
+        and ``name_n``, how many there are. A quantity the table does not
+        have, or that no row has a value of, is NaN with an ``n`` of 0.
+
+    Notes
+    -----
+    The mean and its error are worked out as `bin_points` does, so the value
+    saved for a night is the one plotted for it. The scatter is there because
+    the error of the mean comes only from the errors of the single images,
+    and those are often too small.
+    """
+    result = {}
+    for name, (value_col, error_col) in MEASURED_QUANTITIES.items():
+        mean = error = scatter = np.nan
+        n = 0
+        if value_col in table.colnames:
+            values = _as_float_array(table[value_col])[rows]
+            good = np.isfinite(values)
+            values = values[good]
+            n = int(values.size)
+            if n:
+                mean = float(values.mean())
+                if error_col in table.colnames:
+                    errors = _as_float_array(table[error_col])[rows][good]
+                    error = float(np.sqrt(np.sum(errors**2)) / n)
+            if n > 1:
+                scatter = float(values.std(ddof=1))
+        result[name] = mean
+        result[f"{name}_error"] = error
+        result[f"{name}_scatter"] = scatter
+        result[f"{name}_n"] = n
+    return result
+
+
+def measurements_file_name(photometry_name, night):
+    """
+    The name of the file the saved measurements of one night go in.
+
+    Parameters
+    ----------
+    photometry_name : str
+        Name of the photometry file the measurements are from.
+    night : str
+        The date of the night, as in the ``night`` column of the saved
+        measurements; ``""`` if the night cannot be told.
+
+    Returns
+    -------
+    str
+        The name of the photometry file, less its ending, then the date
+        (`NO_DATE` if there is none), then `MEASUREMENTS_SUFFIX`.
+
+    Notes
+    -----
+    The date is in the name because photometry files tend to all have the
+    same name, one in the folder of each night. With it, the tables saved
+    from different nights can be put in one folder to be combined without
+    one taking the place of another.
+    """
+    return f"{Path(photometry_name).stem}-{night or NO_DATE}{MEASUREMENTS_SUFFIX}"
+
+
+def table_of_rows(rows, columns):
+    """
+    Make a table, with units and descriptions, from a list of rows.
+
+    Parameters
+    ----------
+    rows : list of dict
+        The rows, each with a value for every column.
+    columns : list of tuple
+        ``(name, dtype, unit, description)`` of each column, in order, as in
+        `MEASUREMENT_COLUMNS`.
+
+    Returns
+    -------
+    `astropy.table.Table`
+        The table; it has every column even when ``rows`` is empty.
+    """
+    table = Table()
+    for name, dtype, unit, description in columns:
+        table[name] = Column(
+            [row[name] for row in rows], dtype=dtype, unit=unit, description=description
+        )
+    return table
+
+
+def rows_of_table(table, columns):
+    """
+    Turn a table read from a file back into a list of rows.
+
+    Parameters
+    ----------
+    table : `astropy.table.Table`
+        A table written from `table_of_rows`, read back.
+    columns : list of tuple
+        ``(name, dtype, unit, description)`` of each column, as in
+        `MEASUREMENT_COLUMNS`.
+
+    Returns
+    -------
+    list of dict
+        One dict per row, with plain Python values. A value the file does
+        not have (an empty piece of text is read back as missing, and a file
+        written by an older version may lack a column) is ``""`` for text,
+        NaN for a float and 0 for an integer.
+    """
+    empty = {str: "", float: np.nan, int: 0}
+    rows = []
+    for table_row in table:
+        row = {}
+        for name, dtype, _, _ in columns:
+            value = table_row[name] if name in table.colnames else np.ma.masked
+            row[name] = empty[dtype] if np.ma.is_masked(value) else dtype(value)
+        rows.append(row)
+    return rows
+
+
+def write_table(table, path):
+    """
+    Write a table as ECSV without ever leaving half a file.
+
+    Parameters
+    ----------
+    table : `astropy.table.Table`
+        The table to write.
+    path : str or `pathlib.Path`
+        File to write, replaced if it is there. Its folder must exist.
+
+    Notes
+    -----
+    The table goes to a temporary file in the same folder, which is then
+    renamed over ``path``; the temporary file is removed if anything fails.
+    """
+    path = Path(path)
+    text = io.StringIO()
+    table.write(text, format="ascii.ecsv")
+    temporary = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        temporary.write_text(text.getvalue())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def measurement_text(row):
+    """
+    One line that says what a saved measurement is.
+
+    Parameters
+    ----------
+    row : dict
+        A row of the table of saved measurements.
+
+    Returns
+    -------
+    str
+        The star, passband and night, then the calibrated magnitude with its
+        error and scatter (or, if there is none, the instrumental magnitude,
+        or the relative flux), then how many images were used and excluded.
+    """
+    star = f"Star {row['star_id']}"
+    if row["star_name"]:
+        star += f" {row['star_name']}"
+    parts = [star, row["passband"], row["night"]]
+    for name, label in MEASURED_LABELS.items():
+        if row[f"{name}_n"]:
+            value = f"{label} {row[name]:.4f}"
+            if np.isfinite(row[f"{name}_error"]):
+                value += f" \u00b1 {row[f'{name}_error']:.4f}"
+            if np.isfinite(row[f"{name}_scatter"]):
+                value += f" (scatter {row[f'{name}_scatter']:.4f})"
+            parts.append(value)
+            break
+    images = f"{row['n_images']} image" + ("" if row["n_images"] == 1 else "s")
+    parts.append(f"{images}, {row['n_excluded']} excluded")
+    return " \u00b7 ".join(parts)
+
+
+def _degrees(column, row):
+    """
+    One value of a column of angles, in degrees.
+
+    Parameters
+    ----------
+    column : `astropy.table.Column` or `astropy.units.Quantity`
+        The column; degrees are assumed if it has no unit of angle.
+    row : int
+        Which row.
+
+    Returns
+    -------
+    float
+        The angle in degrees; NaN if the value is masked or not a number.
+    """
+    unit = getattr(column, "unit", None)
+    try:
+        value = float(_as_float_array(column[row : row + 1])[0])
+    except (TypeError, ValueError):
+        return np.nan
+    if unit is not None and unit.physical_type == "angle":
+        value = float((value * unit).to_value(u.deg))
+    return value
+
+
+def user_name():
+    """
+    The name of whoever is running the notebook.
+
+    Returns
+    -------
+    str
+        The JupyterHub user name if the notebook is on a hub, the login name
+        otherwise, or ``""`` if neither can be found.
+    """
+    name = os.environ.get("JUPYTERHUB_USER")
+    if name:
+        return name
+    try:
+        return getpass.getuser()
+    except (OSError, KeyError):
+        return ""
 
 
 def observatory_longitude(table):
@@ -969,6 +1328,9 @@ class LightCurveViewer(ipw.HBox):
     bin_minutes : `ipywidgets.BoundedFloatText`
         Width, in minutes, of the bins of time the points are averaged in;
         0 for no binning. Not shown when the table has no ``bjd`` column.
+    whole_night : `ipywidgets.Checkbox`
+        Averages each night into one point, whatever ``bin_minutes`` says.
+        Not shown when the table has no ``bjd`` column.
     cursor_readout : `ipywidgets.HTML`
         The x and y of the mouse cursor over the plot, in the units of the
         axes, just under the plot; hidden when the cursor leaves the plot.
@@ -995,9 +1357,29 @@ class LightCurveViewer(ipw.HBox):
         disabled when no point is left out.
     excluded_rows : set of int
         The rows of ``table`` (each one star in one image) left out of the
-        averages. They stay left out whatever is plotted, for as long as the
-        viewer lasts; nothing is saved. They are drawn as grey crosses with
-        no error bar.
+        averages. They stay left out whatever is plotted. They are drawn as
+        grey crosses with no error bar. When the viewer was given a file and
+        the table has a ``file`` column, they are also written to a file
+        beside the photometry file (named after it, ending in
+        `EXCLUSIONS_SUFFIX`) each time they change, and read from it when
+        the viewer is made, so they last from one session to the next.
+    save_measurement : `ipywidgets.Button`
+        Saves the average of the night whose point was last clicked (see
+        `night_measurement`). It is disabled unless ``whole_night`` is ticked
+        and the point of a night is selected.
+    save_status : `ipywidgets.HTML`
+        What the last save did, or why it failed, beside the button.
+    measurements : list of dict
+        The saved measurements, one per star, passband and night, as rows of
+        a table with the columns of `MEASUREMENT_COLUMNS`. When the viewer
+        was given a file, the measurements of each night are written to a
+        file of their own beside it (see `measurements_file_name`) each time
+        they change, and read from those files when the viewer is made.
+    saved_list : `ipywidgets.Select`
+        The saved measurements, one line each, under the plot and the
+        controls; hidden when there are none.
+    remove_measurement : `ipywidgets.Button`
+        Removes the measurement picked in ``saved_list``.
     pan_zoom : `ipywidgets.ToggleButton`
         Lets the mouse pan (drag) and zoom (scroll) the plot.
     reset_view : `ipywidgets.Button`
@@ -1011,6 +1393,15 @@ class LightCurveViewer(ipw.HBox):
         self.table = self._load_photometry(photometry)
         # The images are taken to be in the folder of the photometry file.
         self._image_folder = None if isinstance(photometry, Table) else Path(photometry).parent
+        # The files of saved measurements and excluded points go beside the
+        # photometry file, named after it; nowhere if there is no such file.
+        self._photometry_name = ""
+        self._exclusions_path = None
+        if self._image_folder is not None:
+            self._photometry_name = Path(photometry).name
+            self._exclusions_path = self._image_folder / (
+                Path(photometry).stem + EXCLUSIONS_SUFFIX
+            )
         if source_list is None or isinstance(source_list, Table):
             self.source_list = source_list
         else:
@@ -1056,6 +1447,11 @@ class LightCurveViewer(ipw.HBox):
         self.bin_note = ipw.HTML(
             '<span style="opacity: 0.6; font-size: 85%">'
             "Minutes per bin; 0 shows every image</span>"
+        )
+        self.whole_night = ipw.Checkbox(
+            value=False,
+            description="One point per night",
+            tooltip="Average each whole night into one point",
         )
         self.title = ipw.Text(description="Title")
 
@@ -1144,6 +1540,39 @@ class LightCurveViewer(ipw.HBox):
             layout=button_layout,
         )
         self.exclude_buttons = ipw.HBox([self.exclude_point, self.include_all])
+        # The star and night of the point last clicked, when it is the
+        # average of a whole night; None otherwise.
+        self._selected_night = None
+        self.save_measurement = ipw.Button(
+            description="Save measurement",
+            icon="save",
+            tooltip=SAVE_TOOLTIP_OFF,
+            disabled=True,
+            layout=button_layout,
+        )
+        self.save_status = ipw.HTML(layout=ipw.Layout(margin="0 0 0 8px"))
+        self.save_row = ipw.HBox(
+            [self.save_measurement, self.save_status],
+            layout=ipw.Layout(flex_flow="row wrap", align_items="center"),
+        )
+        self.measurements = []
+        self.saved_title = ipw.HTML()
+        self.saved_list = ipw.Select(options=[], rows=4, layout=ipw.Layout(width="100%"))
+        self.remove_measurement = ipw.Button(
+            description="Remove measurement",
+            icon="trash",
+            tooltip="Remove the measurement picked in the list from the saved measurements",
+            layout=button_layout,
+        )
+        # A row of its own under the plot and the controls: it takes the
+        # whole width, so nothing fits beside it. The button is not
+        # stretched to that width; the list is as wide as it is told to be.
+        self.saved = ipw.VBox(
+            [self.saved_title, self.saved_list, self.remove_measurement],
+            layout=ipw.Layout(
+                flex="1 1 100%", min_width="0", display="none", align_items="flex-start"
+            ),
+        )
         self.pan_zoom = ipw.ToggleButton(
             value=False,
             description="Pan/zoom",
@@ -1174,7 +1603,13 @@ class LightCurveViewer(ipw.HBox):
         # to fit beside the picture, the picture goes under them instead,
         # whether or not it is showing, so that it is always in one place.
         self.readouts = ipw.VBox(
-            [self.cursor_readout, self.point_readout, self.exclude_buttons, self.view_buttons],
+            [
+                self.cursor_readout,
+                self.point_readout,
+                self.exclude_buttons,
+                self.save_row,
+                self.view_buttons,
+            ],
             layout=ipw.Layout(
                 flex=f"1 1 {READOUTS_MIN_WIDTH}", min_width="0", justify_content="space-between"
             ),
@@ -1195,16 +1630,20 @@ class LightCurveViewer(ipw.HBox):
             self.error_bars,
             self.bin_minutes,
             self.bin_note,
+            self.whole_night,
             self.title,
         ]
         if len(night_options(self._night_keys)) < 2:
             controls.remove(self.night)
         if "bjd" not in self.table.colnames:
-            # Binning is in time, so it needs the times.
+            # Binning is in time, so it needs the times; and a measurement
+            # that is saved is of a night, which is a bin.
             controls.remove(self.bin_minutes)
             controls.remove(self.bin_note)
+            controls.remove(self.whole_night)
+            self.save_row.layout.display = "none"
         self.controls = ipw.VBox(controls)
-        self.children = [self.plot, self.controls]
+        self.children = [self.plot, self.controls, self.saved]
         # The controls drop below the plot when there is no room beside it,
         # and only then does the plot start to narrow.
         self.layout.flex_flow = "row wrap"
@@ -1220,6 +1659,7 @@ class LightCurveViewer(ipw.HBox):
             self.offset,
             self.error_bars,
             self.bin_minutes,
+            self.whole_night,
         ):
             widget.observe(self._on_change, names="value")
         self.title.observe(self._on_title, names="value")
@@ -1231,10 +1671,16 @@ class LightCurveViewer(ipw.HBox):
         self.reset_view.on_click(lambda button: self.fit_axes())
         self.exclude_point.on_click(lambda button: self._toggle_exclusion())
         self.include_all.on_click(lambda button: self._include_all())
+        self.save_measurement.on_click(lambda button: self._save_measurement())
+        self.remove_measurement.on_click(lambda button: self._remove_measurement())
         self.save_png.on_click(
             lambda button: self.figure.save_png(png_file_name(self.title.value))
         )
         self._redraw()
+        # After the first draw, which hides what is said beside the save
+        # button: these may have something to say there.
+        self._load_exclusions()
+        self._load_measurements()
 
     @staticmethod
     def _load_photometry(photometry):
@@ -1331,6 +1777,9 @@ class LightCurveViewer(ipw.HBox):
     def _on_change(self, change):
         if change["owner"] is self.quantity:
             self._update_note()
+        if change["owner"] is self.whole_night:
+            # The width of the bins means nothing while a night is one bin.
+            self.bin_minutes.disabled = bool(change["new"])
         self._redraw()
 
     def _on_pan_zoom(self, change):
@@ -1429,12 +1878,17 @@ class LightCurveViewer(ipw.HBox):
         Parameters
         ----------
         series : tuple
-            The entry of ``self._series`` the point is in.
+            The entry of ``self._series`` the point is in (see `_add_series`).
         i : int
             Which point of it.
         """
-        mark, label, values, errors, files, rows = series
+        mark, label, values, errors, files, rows, star_id, nights = series
         self._selected_row = None if rows is None else int(rows[i])
+        self._selected_night = None if nights is None else (int(star_id), int(nights[i]))
+        self.save_measurement.disabled = self._selected_night is None
+        self.save_measurement.tooltip = (
+            SAVE_TOOLTIP_OFF if self._selected_night is None else SAVE_TOOLTIP_ON
+        )
         excluded = self._selected_row in self.excluded_rows
         self.exclude_point.disabled = self._selected_row is None
         self.exclude_point.description = "Include point" if excluded else "Exclude point"
@@ -1477,6 +1931,7 @@ class LightCurveViewer(ipw.HBox):
         self.excluded_rows ^= {row}
         self._redraw()
         self._reselect(row)
+        self._write_exclusions()
 
     def _include_all(self):
         """Put every excluded point back into the averages, keeping the selection."""
@@ -1484,6 +1939,7 @@ class LightCurveViewer(ipw.HBox):
         self.excluded_rows = set()
         self._redraw()
         self._reselect(row)
+        self._write_exclusions()
 
     def _reselect(self, row):
         """
@@ -1562,9 +2018,14 @@ class LightCurveViewer(ipw.HBox):
         # The point clicked on may not be plotted any more. Hidden, not
         # emptied, for the same reason as the cursor readout.
         self.point_readout.layout.visibility = "hidden"
+        # What was saved may not be what is plotted any more.
+        self.save_status.layout.visibility = "hidden"
         self._hide_cutout()
         self._series = []
         self._selected_row = None
+        self._selected_night = None
+        self.save_measurement.disabled = True
+        self.save_measurement.tooltip = SAVE_TOOLTIP_OFF
         self.exclude_point.disabled = True
         self.exclude_point.description = "Exclude point"
         self.include_all.disabled = not self.excluded_rows
@@ -1602,9 +2063,12 @@ class LightCurveViewer(ipw.HBox):
         keys = self._night_keys[in_band]
         if "bjd" in data.colnames:
             bjd_all = _as_float_array(data["bjd"])
-            bin_minutes = self.bin_minutes.value
+            whole_night = bool(self.whole_night.value)
+            # A bin with no end holds the whole night (see `bin_points`).
+            bin_minutes = np.inf if whole_night else self.bin_minutes.value
         else:
             bjd_all = np.full(len(data), np.nan)
+            whole_night = False
             bin_minutes = 0
 
         show_errors = self.error_bars.value and err_all is not None
@@ -1721,13 +2185,17 @@ class LightCurveViewer(ipw.HBox):
                     None if err is None else err[in_group],
                     None if files is None else files[in_group],
                     None if table_rows is None else table_rows[in_group],
+                    star_id,
+                    star_keys[in_group] if whole_night else None,
                 )
             if show_errors:
                 marks.append(self._error_bars(x, y, err, color))
         self._install_marks(faded + marks + excluded)
         self.fit_axes()
 
-    def _add_series(self, scatter, label, shift, errors, files=None, rows=None):
+    def _add_series(
+        self, scatter, label, shift, errors, files=None, rows=None, star_id=None, nights=None
+    ):
         """
         Keep what is needed to show the value of a point of ``scatter`` when it is clicked.
 
@@ -1748,8 +2216,308 @@ class LightCurveViewer(ipw.HBox):
         rows : numpy.ndarray or None, optional
             The row of the table each point is from; None if the points are
             bins of several images.
+        star_id : int or None, optional
+            The star the points are of; only needed with ``nights``.
+        nights : numpy.ndarray or None, optional
+            The night (see `night_keys`) each point is the average of; None
+            unless each point is a whole night.
         """
-        self._series.append((scatter, label, scatter.y - shift, errors, files, rows))
+        self._series.append(
+            (scatter, label, scatter.y - shift, errors, files, rows, star_id, nights)
+        )
+
+    def _file_of(self, path):
+        """The name of a file beside the photometry file, safe to show as HTML."""
+        return html.escape(path.name)
+
+    def _load_exclusions(self):
+        """
+        Leave out the points the file of excluded points names, if there is one.
+
+        A point is found by its star and image file. One that is no longer in
+        the photometry table is passed over. If the file cannot be read it is
+        left alone from then on, and never written over; ``save_status``
+        says so. The plot is drawn again if any point is left out.
+        """
+        self._exclusions_readable = True
+        path = self._exclusions_path
+        if path is None or "file" not in self.table.colnames or not path.is_file():
+            return
+        try:
+            saved = rows_of_table(Table.read(path, format="ascii.ecsv"), EXCLUSION_COLUMNS)
+        except Exception as error:
+            # astropy raises many kinds of error for a file it cannot make
+            # sense of; none of them should stop the light curves being shown.
+            self._exclusions_readable = False
+            self._show(
+                self.save_status,
+                f"Could not read {self._file_of(path)} ({html.escape(str(error))}), so "
+                "excluded points are not being saved. Move or delete that file to save them.",
+            )
+            return
+        ids = np.asarray(self.table["star_id"]).astype(int)
+        files = np.asarray(self.table["file"]).astype(str)
+        row_of = {(int(star), name): row for row, (star, name) in enumerate(zip(ids, files))}
+        found = {row_of.get((row["star_id"], row["file"])) for row in saved} - {None}
+        if found:
+            self.excluded_rows = found
+            self._redraw()
+            self._show(
+                self.save_status,
+                f"{len(found)} excluded point{'' if len(found) == 1 else 's'} "
+                f"read from {self._file_of(path)}",
+            )
+
+    def _write_exclusions(self):
+        """
+        Write the points left out of the averages to their file.
+
+        Nothing is written when the viewer was given a table rather than a
+        file, when the table has no ``file`` column to name the points by, or
+        when the file that is there could not be read. A failure to write is
+        said in ``save_status``, not raised.
+        """
+        path = self._exclusions_path
+        if path is None or "file" not in self.table.colnames or not self._exclusions_readable:
+            return
+        ids = np.asarray(self.table["star_id"]).astype(int)
+        files = np.asarray(self.table["file"]).astype(str)
+        passbands = np.asarray(self.table["passband"]).astype(str)
+        if "bjd" in self.table.colnames:
+            bjd = _as_float_array(self.table["bjd"])
+        else:
+            bjd = np.full(len(self.table), np.nan)
+        rows = [
+            {
+                "star_id": int(ids[row]),
+                "file": str(files[row]),
+                "passband": str(passbands[row]),
+                "night": self._night_text(self._night_keys[row]),
+                "bjd": float(bjd[row]),
+            }
+            for row in sorted(self.excluded_rows)
+        ]
+        try:
+            write_table(table_of_rows(rows, EXCLUSION_COLUMNS), path)
+        except OSError as error:
+            self._show(
+                self.save_status,
+                f"Could not write {self._file_of(path)}: {html.escape(str(error))}",
+            )
+
+    @staticmethod
+    def _night_text(key):
+        """The date of a night from its key; ``""`` for a row with no night."""
+        return night_label(key) if key >= 0 else ""
+
+    def _load_measurements(self):
+        """
+        Read the measurements saved earlier, if there are files of them.
+
+        The files are those beside the photometry file that are named after
+        it and a night (see `measurements_file_name`). If one of them cannot
+        be read, saving is switched off, so that it is never written over;
+        ``save_status`` says so, and says so again each time the save or
+        remove button is clicked.
+        """
+        self._measurements_problem = None
+        if self._image_folder is None:
+            return
+        # Nothing but a date, or the stand-in for one, between the name of
+        # the photometry file and the ending: photometry-b-<date>... belongs
+        # to photometry-b, not to photometry.
+        named = re.compile(
+            re.escape(Path(self._photometry_name).stem)
+            + rf"-(\d{{4}}-\d\d-\d\d|{NO_DATE})"
+            + re.escape(MEASUREMENTS_SUFFIX)
+        )
+        rows = []
+        for path in sorted(self._image_folder.iterdir()):
+            if not named.fullmatch(path.name) or not path.is_file():
+                continue
+            try:
+                rows += rows_of_table(Table.read(path, format="ascii.ecsv"), MEASUREMENT_COLUMNS)
+            except Exception as error:
+                # As for the excluded points: whatever is wrong with the
+                # file, the light curves are still shown.
+                self._measurements_problem = (
+                    f"Could not read {self._file_of(path)} ({html.escape(str(error))}), so "
+                    "measurements cannot be saved. Move or delete that file to save them."
+                )
+                self._show(self.save_status, self._measurements_problem)
+                return
+        self.measurements = sorted(rows, key=self._measurement_order)
+        self._update_saved_list()
+
+    def measurement_row(self, star_id, night):
+        """
+        The measurement of one star on one night, in the passband on show.
+
+        Parameters
+        ----------
+        star_id : int
+            The star.
+        night : int
+            The night, as a key (see `night_keys`).
+
+        Returns
+        -------
+        dict
+            A row with the columns of `MEASUREMENT_COLUMNS`. The averages
+            (see `night_measurement`) are of the images of the star that
+            night that have a time and are not in ``excluded_rows``.
+        """
+        ids = np.asarray(self.table["star_id"]).astype(int)
+        bjd = _as_float_array(self.table["bjd"])
+        in_night = (
+            self._passband_rows()
+            & (ids == star_id)
+            & (self._night_keys == night)
+            & np.isfinite(bjd)
+        )
+        rows = np.flatnonzero(in_night)
+        out = np.isin(rows, list(self.excluded_rows))
+        used, left_out = rows[~out], rows[out]
+        position = {}
+        for name in ("ra", "dec"):
+            position[name] = np.nan
+            if name in self.table.colnames and used.size:
+                position[name] = _degrees(self.table[name], int(used[0]))
+        excluded_files = ""
+        if "file" in self.table.colnames:
+            names = np.asarray(self.table["file"]).astype(str)
+            excluded_files = FILE_SEPARATOR.join(names[left_out])
+        return {
+            "star_id": int(star_id),
+            "star_name": _marker_names(self.source_list).get(int(star_id), ""),
+            **position,
+            "passband": str(self.passband.value),
+            "night": self._night_text(night),
+            "bjd": float(bjd[used].mean()) if used.size else np.nan,
+            **night_measurement(self.table, used),
+            "n_images": int(used.size),
+            "n_excluded": int(left_out.size),
+            "excluded_files": excluded_files,
+            "photometry_file": self._photometry_name,
+            "saved_by": user_name(),
+            "saved_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    @staticmethod
+    def _measurement_key(row):
+        """What tells a saved measurement from the others (see `MEASUREMENT_KEY`)."""
+        return tuple(row[name] for name in MEASUREMENT_KEY)
+
+    def _save_measurement(self):
+        """
+        Save the average of the night whose point is selected.
+
+        It takes the place of a measurement of the same star, passband and
+        night saved before. The measurements are kept in order of night,
+        then star, then passband.
+        """
+        if self._selected_night is None or self._cannot_save():
+            return
+        row = self.measurement_row(*self._selected_night)
+        key = self._measurement_key(row)
+        kept = [old for old in self.measurements if self._measurement_key(old) != key]
+        replaced = len(kept) < len(self.measurements)
+        saved = self._set_measurements(
+            kept + [row],
+            row["night"],
+            "Saved in",
+            ", in place of the earlier one" if replaced else "",
+        )
+        if saved:
+            self.saved_list.value = key
+
+    def _cannot_save(self):
+        """
+        Say why measurements cannot be saved, if they cannot.
+
+        Returns
+        -------
+        bool
+            True if the file of saved measurements could not be read when
+            the viewer was made (see `_load_measurements`).
+        """
+        if self._measurements_problem is None:
+            return False
+        self._show(self.save_status, self._measurements_problem)
+        return True
+
+    def _remove_measurement(self):
+        """Remove the measurement picked in the list of saved measurements."""
+        key = self.saved_list.value
+        if key is None or self._cannot_save():
+            return
+        kept = [old for old in self.measurements if self._measurement_key(old) != key]
+        # The night is the last part of the key (see `MEASUREMENT_KEY`).
+        self._set_measurements(kept, key[-1], "Removed from")
+
+    @staticmethod
+    def _measurement_order(row):
+        """What the saved measurements are sorted by: night, then star, then passband."""
+        return (row["night"], row["star_id"], row["passband"])
+
+    def _set_measurements(self, rows, night, done, more=""):
+        """
+        Make ``rows`` the saved measurements, in the file of one night as well.
+
+        Parameters
+        ----------
+        rows : list of dict
+            The measurements, in any order.
+        night : str
+            The night whose measurements have changed, as in the ``night``
+            column. Only the file of that night is written.
+        done : str
+            What to say was done, in ``save_status``, if it worked; the name
+            of the file is put after it.
+        more : str, optional
+            What to say after the name of the file.
+
+        Returns
+        -------
+        bool
+            Whether it worked. If the file cannot be written the
+            measurements stay as they were, and ``save_status`` says why.
+        """
+        rows = sorted(rows, key=self._measurement_order)
+        if self._image_folder is not None:
+            path = self._image_folder / measurements_file_name(self._photometry_name, night)
+            of_night = [row for row in rows if row["night"] == night]
+            try:
+                write_table(table_of_rows(of_night, MEASUREMENT_COLUMNS), path)
+            except OSError as error:
+                self._show(
+                    self.save_status,
+                    f"Could not write {self._file_of(path)}: {html.escape(str(error))}",
+                )
+                return False
+            done = f"{done} {self._file_of(path)}{more}"
+        else:
+            # No file to name, so only the first word: "Saved" or "Removed".
+            done = (
+                f"{done.split()[0]}{more} (not in a file: the viewer was given a table, not a file)"
+            )
+        self.measurements = rows
+        self._update_saved_list()
+        self._show(self.save_status, done)
+        return True
+
+    def _update_saved_list(self):
+        """Show the saved measurements under the plot, or nothing if there are none."""
+        old = self.saved_list.value
+        options = [(measurement_text(row), self._measurement_key(row)) for row in self.measurements]
+        self.saved_list.options = options
+        keys = [key for _, key in options]
+        self.saved_list.value = old if old in keys else (keys[-1] if keys else None)
+        where = ""
+        if self._image_folder is not None:
+            where = " (each night in a file of its own, beside the photometry file)"
+        self.saved_title.value = f"<b>Saved measurements</b>{where}"
+        self.saved.layout.display = None if options else "none"
 
     def _error_bars(self, x, y, err, color, opacity=1.0):
         """
