@@ -39,6 +39,7 @@ dependencies = [
   "ipyevents",
   "ipyfilechooser",
   "bqplot",
+  "lmfit",
 ]
 
 [project.optional-dependencies]
