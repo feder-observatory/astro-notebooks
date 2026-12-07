@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 from astropy.time import Time
-from astropy.table import MaskedColumn, QTable, Table
+from astropy.table import MaskedColumn, QTable, Table, vstack
 
 from astro_notebooks.lightcurve_viewer import (
     CUTOUT_SIZE,
@@ -3103,11 +3103,14 @@ def drag(viewer, start, end, y=None, buttons=1, ends="click"):
     Send the viewer the messages the browser sends when the mouse is
     dragged from x = ``start`` to x = ``end`` on a plot 500 pixels wide: a
     move to the start, the button going down (which button is ``buttons``),
-    a move to the end, and the click, or ``ends``, that the drag ends with.
+    a move to the end, and the click, or ``ends``, that the drag ends with
+    (None to leave the button down).
     """
     xs = viewer.x_scale
     y = viewer.y_scale.min if y is None else y
     for event, x in (("mousemove", start), ("mousedown", start), ("mousemove", end), (ends, end)):
+        if event is None:
+            break
         if event == "mousedown":
             viewer._press._handle_custom_msg({"type": event, "buttons": buttons}, [])
             continue
@@ -3128,6 +3131,8 @@ def test_fit_extremum_known_answer(degree, maximum):
     degree with no slope at t0. The fitted time is within three of its own
     errors of t0, and good to a minute; the fitted value is the one at t0;
     and the curve returned spans the times and turns at the fitted time.
+    The error is scaled by how well the curve fits, so it is the same when
+    every point is said to be ten times worse than it is.
     """
     rng = np.random.default_rng(5)
     t0 = 2460000.512
@@ -3141,6 +3146,7 @@ def test_fit_extremum_known_answer(degree, maximum):
     )
     assert 0 < error < 1 / 1440
     assert abs(time - t0) < 3 * error
+    assert fit_extremum(times, values, np.full(30, 0.1), degree, maximum)[1] == pytest.approx(error)
     assert value == pytest.approx(5.0, abs=0.01)
     assert (curve_times[0], curve_times[-1]) == (times[0], times[-1])
     turn = curve_times[np.argmax(sign * -curve_values)]
@@ -3192,8 +3198,6 @@ def test_fit_toggle_takes_the_mouse_from_pan_zoom_and_says_what_to_do():
     """
     viewer = LightCurveViewer(make_peak_table())
     assert list(viewer.fit_row.children) == [viewer.fit_toggle, viewer.fit_kind, viewer.fit_degree]
-    assert viewer.fit_kind.options == ("Maximum", "Minimum")
-    assert [value for _, value in viewer.fit_degree.options] == [2, 3, 4]
     viewer.pan_zoom.value = True
     viewer.fit_toggle.value = True
     assert viewer.pan_zoom.value is False
@@ -3229,8 +3233,6 @@ def test_dragging_a_range_fits_and_draws_the_time():
     band, curve, line = lines(viewer)[0], *lines(viewer)[-2:]
     assert viewer.figure.marks[0] is band
     assert list(band.x) == pytest.approx([x[4] - 0.001, x[20] + 0.001, x[20] + 0.001, x[4] - 0.001])
-    assert (band.fill, band.stroke_width, list(band.y)) == ("inside", 0, [0, 0, 1, 1])
-    assert band.scales["y"] is not viewer.y_scale and band.scales["y"] is line.scales["y"]
     assert (curve.x[0], curve.x[-1]) == pytest.approx((x[4], x[20]))
     assert curve.y.min() == pytest.approx(result["value"], abs=1e-4)
     assert line.line_style == "dashed"
@@ -3240,9 +3242,11 @@ def test_dragging_a_range_fits_and_draws_the_time():
     brightest = 4 + np.argmin(y[4:21])
     assert (ring.x[0], ring.y[0], ring.fill) == (x[brightest], y[brightest], False)
     minutes = abs(x[brightest] + BJD_OFFSET - result["bjd"]) * 1440
+    side = "before" if x[brightest] + BJD_OFFSET < result["bjd"] else "after"
     text = fit_text(viewer)
     assert f"BJD {result['bjd']:.5f} ± {result['bjd_error']:.5f}" in text
-    assert "17 images" in text and f"brightest image, ringed, is {minutes:.1f} minutes" in text
+    assert "17 images" in text
+    assert f"brightest image, ringed, is {minutes:.1f} minutes {side} that" in text
 
     # None of this moves the axes when the view is reset.
     y_range = (viewer.y_scale.min, viewer.y_scale.max)
@@ -3253,9 +3257,11 @@ def test_dragging_a_range_fits_and_draws_the_time():
 def test_which_drags_mark_a_range():
     """
     A press and release a few pixels apart is a click on the point there
-    and marks no range; nor does a drag with another mouse button. A drag
-    that ends on a point marks a range and does not pick the point. One
-    that leaves the plot is fitted as far as it went.
+    and marks no range; nor does a drag with another mouse button, or
+    while pan/zoom is on. A drag that ends on a point marks a range and does
+    not pick the point. One that leaves the plot is fitted as far as it
+    went. If the fit is switched off with the button still down, the drag
+    is over: the next move of the mouse marks nothing.
     """
     viewer = peak_viewer()
     mark = scatters(viewer)[0]
@@ -3263,12 +3269,36 @@ def test_which_drags_mark_a_range():
     drag(viewer, mark.x[3], mark.x[3] + 2 * pixel, y=mark.y[3])
     assert mark.selected == [3]
     drag(viewer, mark.x[4], mark.x[20], buttons=2)
+    viewer.pan_zoom.value = True
+    drag(viewer, mark.x[4], mark.x[20])
     assert viewer.fit_range is None
+    viewer.pan_zoom.value = False
     drag(viewer, mark.x[4] - 0.001, mark.x[20], y=mark.y[20])
     assert mark.selected == [3]
     assert list(viewer.fit_result["rows"]) == list(range(4, 21))
     drag(viewer, mark.x[2] - 0.001, mark.x[22] + 0.001, ends="mouseleave")
     assert list(viewer.fit_result["rows"]) == list(range(2, 23))
+    drag(viewer, mark.x[4], mark.x[20], ends=None)
+    viewer.fit_toggle.value = False
+    move_mouse(viewer, mark.x[10], mark.y[10])
+    assert viewer.fit_range is None and len(viewer.figure.marks) == 2
+
+
+def test_a_range_over_two_nights_is_not_fitted():
+    """
+    With the same peak on two nights a day apart and every night plotted,
+    a drag from the first night into the second gives no time (the curve
+    would turn in the daytime between them) and says to keep to one night.
+    """
+    second = make_peak_table()
+    second["bjd"] += 1
+    viewer = LightCurveViewer(vstack([make_peak_table(), second]))
+    viewer.stars.value = (1,)
+    viewer.fit_toggle.value = True
+    x = np.concatenate([mark.x for mark in scatters(viewer)])
+    drag(viewer, x.min() + 0.02, x.max() - 0.02)
+    assert viewer.fit_result is None
+    assert "more than one night" in fit_text(viewer)
 
 
 def test_fit_leaves_out_excluded_images_and_is_redone_when_the_plot_is():

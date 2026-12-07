@@ -64,12 +64,9 @@ SELECTED_STYLE = {"stroke": "black", "stroke-width": 2}
 # point that has been clicked: faint, so the points show through it.
 SCATTER_BAND_OPACITY = 0.15
 
-# Colour of what the fit of a time of maximum or minimum draws (the band of
-# the range, the curve, the line at the fitted time and the ring), how many
-# points the curve is drawn with, and the size of the ring.
+# Colour of what the fit of a time of maximum or minimum draws: the band of
+# the range, the curve, the line at the fitted time and the ring.
 FIT_COLOR = "crimson"
-FIT_CURVE_POINTS = 100
-FIT_RING_SIZE = 250
 
 # How a point left out of the averages is drawn: a grey cross, with no error
 # bar, so that it stands apart from the points of every star.
@@ -744,7 +741,7 @@ def fit_extremum(times, values, errors, degree, maximum):
     t0 = best["t0"]
     if t0.stderr is None or abs(t0.value) >= 1 or (best["a2"].value < 0) != maximum:
         return None
-    curve = np.linspace(-1, 1, FIT_CURVE_POINTS)
+    curve = np.linspace(-1, 1, 100)
     return (
         middle + half * t0.value,
         half * t0.stderr,
@@ -1762,21 +1759,18 @@ class LightCurveViewer(ipw.HBox):
             # A drag cannot both mark a range and pan the plot.
             self.pan_zoom.value = False
         else:
-            self.fit_range = None
+            # A drag that is under way is over too.
+            self.fit_range = self._drag = None
         self._fit()
 
     def _on_press(self, event):
-        """
-        Note where a drag that may mark the range of a fit starts.
-
-        Parameters
-        ----------
-        event : dict
-            What ipyevents says of a mouse button going down on the figure.
-        """
-        # While pan/zoom is on the browser reports neither the press nor
-        # the moves of a drag, so there is no need to look at it here.
-        starts = self.fit_toggle.value and event.get("buttons") == 1 and self._cursor is not None
+        """Note where a drag that may mark a fit range starts, from ipyevents' ``event``."""
+        starts = (
+            self.fit_toggle.value
+            and not self.pan_zoom.value
+            and event.get("buttons") == 1
+            and self._cursor is not None
+        )
         # Where the drag started, and whether it has marked a range yet.
         self._drag = [self._cursor, False] if starts else None
 
@@ -1784,25 +1778,22 @@ class LightCurveViewer(ipw.HBox):
         """
         Mark the range of time to fit as the mouse is dragged across the plot.
 
-        A drag of only a few pixels marks nothing, so that it stays a click.
-        While the mouse moves only the band of the range follows it; the fit
-        is done when the drag is over.
+        A drag of a few pixels marks nothing, so that it stays a click. Only
+        the band follows the mouse; the fit is done when the drag is over.
 
         Parameters
         ----------
         here : tuple or None
-            Where the mouse is, in pixels from the left of the plot and on
-            the x axis; None if it has left the plot.
+            Where the mouse is, in pixels and on the x axis; None if off the plot.
         done : bool
-            True if the drag is over: the button was let go (the browser
-            reports a click) or the mouse left the plot.
+            True if the button was let go (a click) or the mouse left the plot.
 
         Returns
         -------
         bool
             True if the mouse was marking a range.
         """
-        if self._drag is None:
+        if self._drag is None or not self.fit_toggle.value:
             return False
         (start_pixel, start_x), marking = self._drag
         if here is not None and (marking or abs(here[0] - start_pixel) > CLICK_TOLERANCE):
@@ -2329,14 +2320,7 @@ class LightCurveViewer(ipw.HBox):
             old.close()
 
     def _time_axis(self):
-        """
-        Where a BJD is on the x axis, when the x axis is a time.
-
-        Returns
-        -------
-        offset, scale : float
-            A BJD is plotted at ``(bjd - offset) * scale``.
-        """
+        """The ``offset, scale`` that put a BJD at ``(bjd - offset) * scale`` on a time axis."""
         if self.x_axis.value == "BJD":
             return BJD_OFFSET, 1
         return self._reference_bjd(self.night.value), 24
@@ -2415,6 +2399,9 @@ class LightCurveViewer(ipw.HBox):
             # An image with no error cannot be weighted, so it is left out.
             use &= errors > 0
             errors = errors[use]
+        if np.unique(self._night_keys[rows[use]]).size > 1:
+            # A curve through two nights turns in the daytime between them.
+            return "The range covers more than one night: drag across one night only"
         kind, degree = self.fit_kind.value, self.fit_degree.value
         # A star is brightest where its magnitude is least.
         highest = (kind == "Maximum") != QUANTITIES[self.quantity.value][2]
@@ -2437,7 +2424,7 @@ class LightCurveViewer(ipw.HBox):
             Lines(x=(curve_times - offset) * scale, y=curve_y, scales=scales, colors=red, stroke_width=2),
             Lines(x=[(time - offset) * scale] * 2, y=[0, 1], scales=full, colors=red, line_style="dashed"),
             Scatter(x=ring_x, y=plotted[[extreme]], scales=scales, fill=False, stroke=FIT_COLOR,
-                    default_size=FIT_RING_SIZE),
+                    default_size=250),
         ]
         self.fit_result = {
             "star_id": int(star), "passband": str(self.passband.value),
