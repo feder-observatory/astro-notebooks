@@ -2349,8 +2349,8 @@ def test_save_button_is_only_for_the_point_of_a_night():
 def test_night_of_one_image_can_be_saved(tmp_path):
     """
     When a night has only one image of the star, that image and the point of
-    the night are at the same place on the plot. A click there picks the
-    point of the night, so the night can still be saved.
+    the night are at the same place on the plot. A click there picks both:
+    the night can be saved, and the image can still be excluded.
     """
     table = make_measurement_table()
     star_in_v = (table["star_id"] == 1) & (table["passband"] == "V")
@@ -2360,6 +2360,8 @@ def test_night_of_one_image_can_be_saved(tmp_path):
     viewer = night_viewer(path)
     click_night(viewer)
     assert not viewer.save_measurement.disabled
+    assert not viewer.exclude_point.disabled
+    assert "image-V-0.fits" in point_text(viewer)
     viewer.save_measurement.click()
     (row,) = saved_rows(path)
     assert row["n_images"] == 1
@@ -2443,6 +2445,35 @@ def test_position_is_saved_in_degrees():
     row = viewer.measurement_row(1, viewer._night_keys[0])
     assert row["ra"] == pytest.approx(150.0)
     assert np.isnan(row["dec"])
+
+
+def test_missing_position_is_saved_as_nan():
+    """
+    A position that is masked in the photometry table is saved as NaN, not
+    as whatever number happens to lie under the mask.
+    """
+    table = Table(make_measurement_table(), masked=True)
+    table["ra"].mask = True
+    viewer = night_viewer(table)
+    row = viewer.measurement_row(1, viewer._night_keys[0])
+    assert np.isnan(row["ra"])
+    assert row["dec"] == 41.0
+
+
+def test_position_that_is_not_a_number_does_not_raise(tmp_path):
+    """
+    A photometry file whose position is text cannot be saved from, and the
+    click on the save button says so instead of raising.
+    """
+    table = make_measurement_table()
+    table.replace_column("ra", ["10:04:00"] * len(table))
+    path = tmp_path / "photometry.ecsv"
+    table.write(path)
+    viewer = night_viewer(path)
+    click_night(viewer)
+    viewer.save_measurement.click()
+    assert status_text(viewer).startswith(f"Not saved in {NIGHT_FILE}: ")
+    assert [found.name for found in tmp_path.iterdir()] == ["photometry.ecsv"]
 
 
 def test_saving_a_night_again_replaces_it(measurement_file):
@@ -2667,6 +2698,22 @@ def test_excluded_point_is_of_the_night_it_was_excluded_on(tmp_path):
     assert viewer.table["bjd"][row] < 2460002
     second = night_viewer(path)
     assert second.excluded_rows == {row}
+
+
+def test_excluded_point_of_no_night_is_remembered(tmp_path):
+    """
+    An excluded image whose night cannot be told is written with no night,
+    which is read back from the file as missing; it is still the image left
+    out when the photometry file is opened again.
+    """
+    table = make_measurement_table()
+    table["night"] = np.nan
+    path = tmp_path / "photometry.ecsv"
+    table.write(path)
+    viewer = night_viewer(path)
+    exclude_image(viewer, 3)
+    assert len(viewer.excluded_rows) == 1
+    assert night_viewer(path).excluded_rows == viewer.excluded_rows
 
 
 def test_excluded_points_file_that_cannot_be_read_is_left_alone(measurement_file):

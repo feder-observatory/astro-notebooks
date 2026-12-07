@@ -1660,20 +1660,24 @@ class LightCurveViewer(ipw.HBox):
             y_scale = pixel["y"] / abs(y - y_top)
         except (KeyError, TypeError, ZeroDivisionError):
             return
-        best = None
+        best = night = None
         for series in self._series:
             mark = series[0]
             distance = np.hypot((mark.x - x) * x_scale, (mark.y - y) * y_scale)
             if not distance.size:
                 continue
-            # The point of a night of one image is where that image is; it
-            # is the one picked, or the night could never be saved.
-            nearer = best is None or distance.min() < best[0]
-            if nearer or (series[7] is not None and distance.min() == best[0]):
-                best = (distance.min(), int(np.argmin(distance)), series)
+            nearest = (distance.min(), int(np.argmin(distance)), series)
+            if best is None or nearest[0] < best[0]:
+                best, night = nearest, None
+            elif nearest[0] == best[0] and series[7] is not None:
+                # The point of a night of one image is where that image is.
+                night = nearest
         if best is None or best[0] > CLICK_TOLERANCE:
             return
         self._select(best[2], best[1])
+        if night is not None:
+            # The image is selected, to be excluded; its night can be saved.
+            self._select_night(night[2][6], night[2][7][night[1]])
 
     def _select(self, series, i):
         """
@@ -1689,14 +1693,7 @@ class LightCurveViewer(ipw.HBox):
         mark, label, values, errors, files, rows, star_id, nights, spread = series
         self._shade_scatter(mark, i, spread)
         self._selected_row = None if rows is None else int(rows[i])
-        # A night that cannot be told has no date to name a file after.
-        self._selected_night = None
-        if nights is not None and nights[i] >= 0:
-            self._selected_night = (int(star_id), int(nights[i]))
-        self.save_measurement.disabled = self._selected_night is None
-        self.save_measurement.tooltip = (
-            SAVE_TOOLTIP_OFF if self._selected_night is None else SAVE_TOOLTIP_ON
-        )
+        self._select_night(star_id, None if nights is None else nights[i])
         excluded = self._selected_row in self.excluded_rows
         self.exclude_point.disabled = self._selected_row is None
         self.exclude_point.description = "Include point" if excluded else "Exclude point"
@@ -1725,6 +1722,24 @@ class LightCurveViewer(ipw.HBox):
         if len(self._series) > 1:
             text = f"{label}: {text}"
         self._show(self.point_readout, text)
+
+    def _select_night(self, star_id, night):
+        """
+        Make one night of one star the night the save button saves.
+
+        Parameters
+        ----------
+        star_id : int or None
+            The star.
+        night : int or None
+            The night, as a key (see `night_keys`). None, or the key of a
+            night that cannot be told (which has no date to name a file
+            after), switches the save button off.
+        """
+        can_save = night is not None and night >= 0
+        self._selected_night = (int(star_id), int(night)) if can_save else None
+        self.save_measurement.disabled = not can_save
+        self.save_measurement.tooltip = SAVE_TOOLTIP_ON if can_save else SAVE_TOOLTIP_OFF
 
     def _toggle_exclusion(self):
         """
@@ -1833,9 +1848,7 @@ class LightCurveViewer(ipw.HBox):
         self.scatter_band = None
         self._series = []
         self._selected_row = None
-        self._selected_night = None
-        self.save_measurement.disabled = True
-        self.save_measurement.tooltip = SAVE_TOOLTIP_OFF
+        self._select_night(None, None)
         self.exclude_point.disabled = True
         self.exclude_point.description = "Exclude point"
         self.include_all.disabled = not self.excluded_rows
@@ -2227,7 +2240,9 @@ class LightCurveViewer(ipw.HBox):
         for name in ("ra", "dec"):
             position[name] = np.nan
             if name in self.table.colnames and used.size:
-                position[name] = float(u.Quantity(self.table[name], u.deg)[used[0]].value)
+                value = self.table[name][used[0]]
+                if not np.ma.is_masked(value):
+                    position[name] = float(u.Quantity(value, u.deg).value)
         excluded_files = ""
         if "file" in self.table.colnames:
             names = np.asarray(self.table["file"]).astype(str)
@@ -2270,15 +2285,17 @@ class LightCurveViewer(ipw.HBox):
         if self._image_folder is None:
             self._show(self.save_status, "Not saved: the viewer was given a table, not a file")
             return
-        saved = Table(rows=[self.measurement_row(*self._selected_night)])
-        for name, unit in MEASUREMENT_UNITS.items():
-            saved[name].unit = unit
-        saved["bjd"].description = BJD_DESCRIPTION
+        star_id, night = self._selected_night
         stem = Path(self._photometry_name).stem
-        path = self._image_folder / f"{stem}-{saved['night'][0]}{MEASUREMENTS_SUFFIX}"
+        path = self._image_folder / f"{stem}-{night_label(night)}{MEASUREMENTS_SUFFIX}"
         name = html.escape(path.name)
         replaced = False
         try:
+            saved = Table(
+                rows=[self.measurement_row(star_id, night)],
+                units=MEASUREMENT_UNITS,
+                descriptions={"bjd": BJD_DESCRIPTION},
+            )
             if path.is_file():
                 old = Table.read(path, format="ascii.ecsv")
                 same = (old["star_id"] == saved["star_id"][0]) & (
@@ -2289,8 +2306,8 @@ class LightCurveViewer(ipw.HBox):
                 saved.sort(["star_id", "passband"])
             saved.write(path, format="ascii.ecsv", overwrite=True)
         except Exception as error:
-            # astropy raises many kinds of error for a file it cannot make
-            # sense of, and a disk can fail in as many ways.
+            # astropy raises many kinds of error for a table or a file it
+            # cannot make sense of, and a disk can fail in as many ways.
             self._show(self.save_status, f"Not saved in {name}: {html.escape(str(error))}")
             return
         self._show(
