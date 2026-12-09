@@ -152,8 +152,9 @@ def plot_measurements(measurements, separate_passbands=False):
         The plot, brighter at the top, with the measurements of a passband
         joined by a line in order of time and the passbands in different
         colors and markers. Each star has its own panel, or its own column
-        of panels, and every panel spans the same dates. Measurements with
-        no calibrated magnitude or no time are left out.
+        of panels, and every panel spans the same dates, which are those of
+        the ``bjd`` column as they are: barycentric, in TDB. Measurements
+        with no calibrated magnitude or no time are left out.
 
     Raises
     ------
@@ -190,7 +191,7 @@ def plot_measurements(measurements, separate_passbands=False):
                 rows = rows[np.argsort(columns["bjd"][rows])]
                 if rows.size:
                     axis.errorbar(
-                        Time(columns["bjd"][rows], format="jd").to_datetime(),
+                        Time(columns["bjd"][rows], format="jd", scale="tdb").to_datetime(),
                         columns["mag_cal"][rows],
                         yerr=columns["mag_cal_error"][rows],
                         marker=styles[band][1],
@@ -212,6 +213,6 @@ def plot_measurements(measurements, separate_passbands=False):
     for axis, star in zip(axes[0], stars):
         axis.set_title(f"Star {star}")
     for axis in axes[-1]:
-        axis.set_xlabel("Date (UTC)")
+        axis.set_xlabel("Date (barycentric, TDB)")
         axis.tick_params(axis="x", labelrotation=30)
     return figure

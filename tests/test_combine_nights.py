@@ -172,7 +172,8 @@ def test_plot_has_a_panel_for_each_star_and_a_series_for_each_passband():
     the calibrated magnitudes of each passband as a series of its own
     (B always in the same blue), brighter at the top, and leaves out a
     measurement whose calibrated magnitude or time is missing: NaN, or
-    blank as a column that one night's file lacks is after stacking.
+    blank as a column that one night's file lacks is after stacking. The
+    date axis says what the times are: barycentric, in TDB, not UTC.
     """
     measurements = Table(
         rows=[
@@ -197,6 +198,7 @@ def test_plot_has_a_panel_for_each_star_and_a_series_for_each_passband():
     low, high = first.get_ylim()
     assert low > high
     assert first.lines[0].get_linestyle() == "-"
+    assert first.get_xlabel() == second.get_xlabel() == "Date (barycentric, TDB)"
 
 
 def test_plot_with_a_panel_for_each_passband():
