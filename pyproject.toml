@@ -29,6 +29,7 @@ dependencies = [
   "stellarphot",
   "photutils",
   "Pillow",
+  "matplotlib",
   "numpy",
   "reproject>=0.13",
   "astrowidgets>=0.6.0",

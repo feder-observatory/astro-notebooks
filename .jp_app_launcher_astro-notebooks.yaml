@@ -39,3 +39,11 @@
   cwd: not_used
   type: notebook
   catalog: Astro tools
+
+- title: Combine nights
+  description: Put the measurements saved for each night of an object in one file
+  source: ../astro_notebooks/combine-nights-template.ipynb
+  icon: ../astro-notebooks/stellarphot-logo.svg
+  cwd: not_used
+  type: notebook
+  catalog: Astro tools
